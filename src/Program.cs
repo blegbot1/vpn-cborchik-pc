@@ -1,0 +1,202 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Security.Principal;
+using System.Text;
+using System.Windows.Forms;
+
+namespace Cborchik
+{
+    internal static class Program
+    {
+        public static string Version()
+        {
+            return "1.0";
+        }
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            try { Console.OutputEncoding = Encoding.UTF8; } catch (Exception) { }
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch (Exception) { }
+            Store.Load();
+
+            if (args.Length > 0 && args[0] == "/selftest")
+            {
+                string outFile = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "cborchik-selftest.txt");
+                StringWriter sw = new StringWriter();
+                TextWriter old = Console.Out;
+                Console.SetOut(sw);
+                try
+                {
+                    SelfTest();
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[FAIL] selftest упал: " + ex);
+                }
+                Console.SetOut(old);
+                File.WriteAllText(outFile, sw.ToString(), Encoding.UTF8);
+                return;
+            }
+
+            if (args.Length > 0 && args[0].StartsWith("/"))
+            {
+                Store.EnsureSeedConfig();
+                Cli.Run(args);
+                return;
+            }
+
+            if (!Elevation.IsAdmin())
+            {
+                if (AliveFresh())
+                {
+                    TouchShow();
+                    return;
+                }
+                if (Elevation.TrySilentElevate()) return;
+                Relaunch(args);
+                return;
+            }
+
+            Elevation.EnsureRegistered();
+
+            bool created;
+            using (System.Threading.Mutex m = new System.Threading.Mutex(true, "vpn-cborchik-ui", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show("vpn-cborchik уже запущен", "vpn-cborchik");
+                    return;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Store.EnsureSeedConfig();
+                Application.Run(new MainForm());
+            }
+        }
+
+        private static bool IsAdmin()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal p = new WindowsPrincipal(id);
+                    return p.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool AliveFresh()
+        {
+            try
+            {
+                string f = Path.Combine(Store.Root(), "alive.txt");
+                if (!File.Exists(f)) return false;
+                long ticks;
+                if (!long.TryParse(File.ReadAllText(f).Trim(), out ticks)) return false;
+                TimeSpan age = DateTime.Now - new DateTime(ticks, DateTimeKind.Local);
+                return age.TotalSeconds >= 0 && age.TotalSeconds < 6;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void TouchShow()
+        {
+            try { File.WriteAllText(Path.Combine(Store.Root(), "show.flag"), "1"); }
+            catch (Exception) { }
+        }
+
+        private static void Relaunch(string[] args)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(Application.ExecutablePath);
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.Arguments = JoinArgs(args);
+                psi.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                Process.Start(psi);
+            }
+            catch (Exception)
+            {
+                MessageBox.Show("для работы нужны права администратора: служба туннеля системная.", "vpn-cborchik");
+            }
+        }
+
+        private static string JoinArgs(string[] args)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.Append('"').Append(args[i].Replace("\"", "")).Append('"');
+            }
+            return sb.ToString();
+        }
+
+        private static void Check(string name, bool ok, string extra)
+        {
+            Console.WriteLine((ok ? "[ok]   " : "[FAIL] ") + name + (extra == null ? "" : "  " + extra));
+        }
+
+        private static void SelfTest()
+        {
+            Console.WriteLine("vpn-cborchik " + Version() + " selftest");
+            Console.WriteLine("exe: " + AppDomain.CurrentDomain.BaseDirectory);
+            Check("движок amneziawg.exe", File.Exists(Engine.WgExe()), Engine.WgExe());
+            Check("движок awg.exe", File.Exists(Engine.AwgExe()), Engine.AwgExe());
+            Check("wintun.dll", File.Exists(Path.Combine(Engine.Dir(), "wintun.dll")), null);
+
+            string eo;
+            int ec = Engine.Exec(Engine.WgExe(), "/?", 8000, out eo);
+            Check("движок отвечает", eo.IndexOf("installtunnelservice", StringComparison.OrdinalIgnoreCase) >= 0, "exit=" + ec);
+
+            byte[] alice = Hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+            byte[] bob = Hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+            byte[] alicePub = Warp.X25519(alice, Warp.BasePoint());
+            byte[] bobPub = Warp.X25519(bob, Warp.BasePoint());
+            Check("x25519 pub alice", ToHex(alicePub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", ToHex(alicePub));
+            Check("x25519 pub bob", ToHex(bobPub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", ToHex(bobPub));
+            byte[] sharedA = Warp.X25519(alice, bobPub);
+            byte[] sharedB = Warp.X25519(bob, alicePub);
+            Check("x25519 shared", ToHex(sharedA) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" && ToHex(sharedA) == ToHex(sharedB), ToHex(sharedA));
+
+            int ping = Engine.PingTcp("1.1.1.1", 443, 2500);
+            Check("ping tcp 1.1.1.1:443", ping >= 0, ping + " мс");
+
+            string[] cfgs = Store.Configs();
+            Check("конфиги", cfgs.Length > 0, cfgs.Length + " шт");
+
+            try
+            {
+                WarpAccount a = Warp.Register();
+                Check("warp register", true, a.V4 + " / " + a.PublicKey.Substring(0, 8) + "...");
+                string conf = Warp.BuildConf(a);
+                Check("warp conf", conf.IndexOf("PrivateKey = " + a.PrivateKey) >= 0 && conf.IndexOf("Jc =") >= 0, conf.Length + " байт");
+                Check("warp порты", Tunnel.Ports(conf).Length >= 5, null);
+            }
+            catch (Exception ex)
+            {
+                Check("warp register", false, ex.Message);
+            }
+        }
+
+        private static byte[] Hex(string s)
+        {
+            byte[] b = new byte[s.Length / 2];
+            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(s.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        private static string ToHex(byte[] b)
+        {
+            StringBuilder sb = new StringBuilder(b.Length * 2);
+            for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+}

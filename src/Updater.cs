@@ -1,0 +1,146 @@
+using System;
+using System.Collections;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace Cborchik
+{
+    internal sealed class UpdateInfo
+    {
+        public string Tag = "";
+        public string Url = "";
+        public string AssetName = "";
+    }
+
+    internal static class Updater
+    {
+        public const string Repo = "blegbot1/vpn-cborchik-pc";
+
+        public static UpdateInfo Latest()
+        {
+            string json;
+            using (WebClientEx wc = new WebClientEx())
+            {
+                wc.Headers["User-Agent"] = "vpn-cborchik";
+                wc.Headers["Accept"] = "application/vnd.github+json";
+                json = wc.GetText("https://api.github.com/repos/" + Repo + "/releases/latest");
+            }
+            if (string.IsNullOrEmpty(json)) throw new Exception("пустой ответ github");
+
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            Hashtable root = js.DeserializeObject(json) as Hashtable;
+            if (root == null) throw new Exception("не разобрал ответ github");
+
+            UpdateInfo info = new UpdateInfo();
+            object tag = root["tag_name"];
+            if (tag != null) info.Tag = Convert.ToString(tag);
+
+            object[] assets = root["assets"] as object[];
+            if (assets != null)
+            {
+                for (int i = 0; i < assets.Length; i++)
+                {
+                    Hashtable a = assets[i] as Hashtable;
+                    if (a == null) continue;
+                    string name = Convert.ToString(a["name"]);
+                    string url = Convert.ToString(a["browser_download_url"]);
+                    if (name == null || url == null) continue;
+                    if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        info.AssetName = name;
+                        info.Url = url;
+                        break;
+                    }
+                }
+            }
+            if (info.Tag.Length == 0) throw new Exception("в релизе нет tag_name");
+            return info;
+        }
+
+        public static bool IsNewer(string tag, string current)
+        {
+            int[] a = Parts(tag);
+            int[] b = Parts(current);
+            int n = Math.Max(a.Length, b.Length);
+            for (int i = 0; i < n; i++)
+            {
+                int x = i < a.Length ? a[i] : 0;
+                int y = i < b.Length ? b[i] : 0;
+                if (x > y) return true;
+                if (x < y) return false;
+            }
+            return false;
+        }
+
+        private static int[] Parts(string v)
+        {
+            string s = v.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase) || s.StartsWith("pc-", StringComparison.OrdinalIgnoreCase))
+            {
+                int i = s.IndexOfAny(new char[] { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' });
+                if (i > 0) s = s.Substring(i);
+            }
+            string[] raw = s.Split('.');
+            int[] res = new int[raw.Length];
+            for (int i = 0; i < raw.Length; i++)
+            {
+                int n;
+                string p = raw[i];
+                StringBuilder digits = new StringBuilder();
+                for (int j = 0; j < p.Length; j++) if (char.IsDigit(p[j])) digits.Append(p[j]);
+                if (!int.TryParse(digits.ToString(), out n)) n = 0;
+                res[i] = n;
+            }
+            return res;
+        }
+
+        public static string Download(UpdateInfo info)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "vpn-cborchik-upd");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            string zip = Path.Combine(dir, "update.zip");
+            using (WebClientEx wc = new WebClientEx())
+            {
+                wc.Headers["User-Agent"] = "vpn-cborchik";
+                wc.DownloadFile(info.Url, zip);
+            }
+            Log.Write("обновление скачано: " + zip + " (" + new FileInfo(zip).Length + " байт)");
+            return zip;
+        }
+
+        public static void ApplyAndRestart(string zipPath)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "vpn-cborchik-upd");
+            string payload = Path.Combine(dir, "payload");
+            if (Directory.Exists(payload)) Directory.Delete(payload, true);
+            Directory.CreateDirectory(payload);
+            ZipFile.ExtractToDirectory(zipPath, payload);
+            File.Delete(zipPath);
+
+            string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            string bat = Path.Combine(dir, "apply.bat");
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("@echo off");
+            sb.AppendLine("cd /d \"%~dp0\"");
+            sb.AppendLine(":wait");
+            sb.AppendLine("tasklist /fi \"imagename eq vpn-cborchik.exe\" 2>nul | find /i \"vpn-cborchik.exe\" >nul");
+            sb.AppendLine("if not errorlevel 1 ( timeout /t 1 /nobreak >nul & goto wait )");
+            sb.AppendLine("xcopy \"%~dp0payload\\*\" \"" + appDir + "\" /E /Y /I >nul");
+            sb.AppendLine("start \"\" \"" + appDir + "\\vpn-cborchik.exe\"");
+            sb.AppendLine("del \"%~f0\"");
+            File.WriteAllText(bat, sb.ToString(), Encoding.Default);
+            Log.Write("обновление: применяю через " + bat);
+
+            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            Process.Start(psi);
+        }
+    }
+}

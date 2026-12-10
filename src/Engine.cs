@@ -1,0 +1,239 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text;
+
+namespace Cborchik
+{
+    internal sealed class NetStats
+    {
+        public bool Up;
+        public long Rx;
+        public long Tx;
+    }
+
+    internal static class Engine
+    {
+        public static string Dir()
+        {
+            string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG");
+            if (File.Exists(Path.Combine(installed, "amneziawg.exe"))) return installed;
+            string bundled = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine");
+            if (File.Exists(Path.Combine(bundled, "amneziawg.exe"))) return bundled;
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "vpn-cborchik", "engine");
+        }
+
+        public static string WgExe()
+        {
+            return Path.Combine(Dir(), "amneziawg.exe");
+        }
+
+        public static string AwgExe()
+        {
+            return Path.Combine(Dir(), "awg.exe");
+        }
+
+        public static bool Present()
+        {
+            return File.Exists(WgExe()) && File.Exists(Path.Combine(Dir(), "wintun.dll"));
+        }
+
+        public static string Service(string tunnel)
+        {
+            return "AmneziaWGTunnel$" + tunnel;
+        }
+
+        public static int Exec(string exe, string args, int timeoutMs, out string output)
+        {
+            output = "";
+            if (!File.Exists(exe))
+            {
+                output = "нет файла: " + exe;
+                return -1;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                StringBuilder sb = new StringBuilder();
+                using (Process p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (sb) sb.AppendLine(e.Data);
+                    };
+                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (sb) sb.AppendLine(e.Data);
+                    };
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch (Exception) { }
+                        p.WaitForExit(3000);
+                        lock (sb) output = sb.ToString();
+                        return -2;
+                    }
+                    p.WaitForExit();
+                    lock (sb) output = sb.ToString();
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                output = ex.Message;
+                return -1;
+            }
+        }
+
+        public static int Install(string confPath, out string output)
+        {
+            return Exec(WgExe(), "/installtunnelservice \"" + confPath + "\"", 30000, out output);
+        }
+
+        public static int Uninstall(string tunnel, out string output)
+        {
+            return Exec(WgExe(), "/uninstalltunnelservice " + tunnel, 30000, out output);
+        }
+
+        public static bool ServiceExists(string tunnel)
+        {
+            string o;
+            string sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            int code = Exec(sc, "query \"" + Service(tunnel) + "\"", 8000, out o);
+            return code == 0;
+        }
+
+        public static string RunState(string tunnel)
+        {
+            string o;
+            string sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            Exec(sc, "query \"" + Service(tunnel) + "\"", 8000, out o);
+            if (o.IndexOf("RUNNING", StringComparison.Ordinal) >= 0) return "running";
+            if (o.IndexOf("START_PENDING", StringComparison.Ordinal) >= 0) return "starting";
+            if (o.IndexOf("STOP_PENDING", StringComparison.Ordinal) >= 0) return "stopping";
+            if (o.IndexOf("STOPPED", StringComparison.Ordinal) >= 0) return "stopped";
+            return "none";
+        }
+
+        public static string Show(string tunnel)
+        {
+            string o;
+            Exec(AwgExe(), "show " + tunnel, 8000, out o);
+            return o;
+        }
+
+        public static bool HasHandshake(string tunnel, out string raw)
+        {
+            raw = Show(tunnel);
+            if (raw.Length == 0) return false;
+            string[] lines = raw.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i].Trim();
+                if (ln.StartsWith("latest handshake", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (ln.IndexOf("never", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static NetStats ReadStats(string tunnel)
+        {
+            NetStats st = new NetStats();
+            try
+            {
+                NetworkInterface[] all = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    NetworkInterface ni = all[i];
+                    string desc = ni.Description == null ? "" : ni.Description;
+                    bool match = string.Equals(ni.Name, tunnel, StringComparison.OrdinalIgnoreCase);
+                    if (!match) match = desc.IndexOf("AmneziaWG", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!match) match = desc.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!match) continue;
+                    bool up = ni.OperationalStatus == OperationalStatus.Up;
+                    long rx = 0, tx = 0;
+                    try
+                    {
+                        IPv4InterfaceStatistics s = ni.GetIPv4Statistics();
+                        rx = s.BytesReceived;
+                        tx = s.BytesSent;
+                    }
+                    catch (Exception) { }
+                    if (up)
+                    {
+                        st.Up = true;
+                        st.Rx = rx;
+                        st.Tx = tx;
+                        return st;
+                    }
+                    if (st.Rx == 0 && st.Tx == 0) { st.Rx = rx; st.Tx = tx; }
+                }
+            }
+            catch (Exception) { }
+            return st;
+        }
+
+        public static int PingTcp(string host, int port, int timeoutMs)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                int r = PingTcpOnce(host, port, timeoutMs);
+                if (r >= 0) return r;
+                if (attempt < 2) System.Threading.Thread.Sleep(400);
+            }
+            return -1;
+        }
+
+        private static int PingTcpOnce(string host, int port, int timeoutMs)
+        {
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(host);
+                IPAddress ip = null;
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork) { ip = addrs[i]; break; }
+                }
+                if (ip == null && addrs.Length > 0) ip = addrs[0];
+                if (ip == null) return -1;
+
+                using (TcpClient c = new TcpClient())
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    IAsyncResult ar = c.BeginConnect(ip, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return -1;
+                    c.EndConnect(ar);
+                    sw.Stop();
+                    return (int)sw.ElapsedMilliseconds;
+                }
+            }
+            catch (Exception) { return -1; }
+        }
+
+        public static void FlushDns()
+        {
+            try
+            {
+                string ipconfig = Path.Combine(Environment.SystemDirectory, "ipconfig.exe");
+                string o;
+                Exec(ipconfig, "/flushdns", 8000, out o);
+            }
+            catch (Exception) { }
+        }
+    }
+}
