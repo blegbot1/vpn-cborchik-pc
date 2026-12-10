@@ -225,6 +225,34 @@ namespace Cborchik
             catch (Exception) { return -1; }
         }
 
+        /// <summary>реально ли проходит интернет (не только handshake): короткий HTTP-запрос</summary>
+        public static bool NetOk(int timeoutMs)
+        {
+            string[] urls = new string[]
+            {
+                "http://cp.cloudflare.com/generate_204",
+                "http://connectivitycheck.gstatic.com/generate_204"
+            };
+            for (int i = 0; i < urls.Length; i++)
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(urls[i]);
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                    req.Proxy = null;
+                    req.Method = "GET";
+                    req.UserAgent = "vpn-cborchik";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        if ((int)resp.StatusCode < 500) return true;
+                    }
+                }
+                catch (Exception) { }
+            }
+            return false;
+        }
+
         public static void FlushDns()
         {
             try
@@ -243,12 +271,16 @@ namespace Cborchik
             Exec(sc, "query type= service state= all", 15000, out o);
             System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
             string[] lines = o.Replace("\r", "").Split('\n');
+            const string mark = "AmneziaWGTunnel$";
             for (int i = 0; i < lines.Length; i++)
             {
-                string ln = lines[i].Trim();
-                const string prefix = "SERVICE_NAME: AmneziaWGTunnel$";
-                if (!ln.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                string name = ln.Substring(prefix.Length).Trim();
+                // метка SERVICE_NAME локализована (ИМЯ_СЛУЖБЫ на ru), поэтому ищем сам префикс
+                string ln = lines[i];
+                int at = ln.IndexOf(mark, StringComparison.OrdinalIgnoreCase);
+                if (at < 0) continue;
+                string name = ln.Substring(at + mark.Length).Trim();
+                int sp = name.IndexOfAny(new char[] { ' ', '\t' });
+                if (sp > 0) name = name.Substring(0, sp);
                 if (name.Length > 0 && !list.Contains(name)) list.Add(name);
             }
             return list.ToArray();

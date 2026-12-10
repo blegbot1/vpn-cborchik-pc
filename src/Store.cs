@@ -137,6 +137,15 @@ namespace Cborchik
             return path;
         }
 
+        public static string PutText(string name, string text)
+        {
+            string baseName = Sanitize(name);
+            if (baseName.Length == 0) baseName = "conf";
+            string path = Path.Combine(ConfigsDir(), baseName + ".conf");
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            return path;
+        }
+
         public static void Delete(string path)
         {
             try

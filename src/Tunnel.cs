@@ -13,7 +13,10 @@ namespace Cborchik
         public static int[] Ports(string conf)
         {
             List<int> list = new List<int>();
+            // сначала последний рабочий порт этого профиля — так подключение к «быстрым»
+            int good = Store.GetInt("last_port", 0);
             int basePort = PortOf(conf);
+            if (good > 0 && good != basePort) list.Add(good);
             if (basePort > 0) list.Add(basePort);
             for (int i = 0; i < ExtraPorts.Length; i++)
             {
@@ -59,6 +62,16 @@ namespace Cborchik
             string tunPath = Path.Combine(Store.TunnelsDir(), name + ".conf");
             UTF8Encoding utf8 = new UTF8Encoding(false);
 
+            // если такой сервис остался от прошлой попытки — установка упадёт
+            // с "Tunnel already installed and running", поэтому снимаем заранее
+            string pre;
+            Engine.Uninstall(name, out pre);
+            for (int i = 0; i < 10; i++)
+            {
+                if (!Engine.ServiceExists(name)) break;
+                Thread.Sleep(300);
+            }
+
             int[] ports = Ports(text);
             for (int attempt = 0; attempt < ports.Length; attempt++)
             {
@@ -76,7 +89,7 @@ namespace Cborchik
                 }
 
                 bool ok = false;
-                for (int i = 0; i < 15; i++)
+                for (int i = 0; i < 8; i++)
                 {
                     Thread.Sleep(1000);
                     string raw;
@@ -94,6 +107,7 @@ namespace Cborchik
 
                 if (ok)
                 {
+                    Store.Set("last_port", port.ToString());
                     Log.Write("туннель поднят: " + name + ", порт " + port);
                     return name;
                 }
