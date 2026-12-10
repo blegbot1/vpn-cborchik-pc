@@ -62,6 +62,8 @@ namespace Cborchik
 
             Elevation.EnsureRegistered();
 
+            KillOtherInstances();
+
             bool created;
             using (System.Threading.Mutex m = new System.Threading.Mutex(true, "vpn-cborchik-ui", out created))
             {
@@ -75,6 +77,29 @@ namespace Cborchik
                 Store.EnsureSeedConfig();
                 Application.Run(new MainForm());
             }
+        }
+
+        // Единственный экземпляр: старые копии (в т.ч. повышенные) убиваются,
+        // иначе после обновления висят две ui и общий мьютекс.
+        private static void KillOtherInstances()
+        {
+            try
+            {
+                int self = Process.GetCurrentProcess().Id;
+                Process[] all = Process.GetProcessesByName("vpn-cborchik");
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i].Id == self) continue;
+                    try
+                    {
+                        all[i].Kill();
+                        all[i].WaitForExit(3000);
+                        Log.Write("закрыл старую копию pid=" + all[i].Id);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            catch (Exception) { }
         }
 
         private static bool IsAdmin()

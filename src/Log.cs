@@ -35,6 +35,18 @@ namespace Cborchik
             }
         }
 
+        public static void Clear()
+        {
+            lock (Gate)
+            {
+                try
+                {
+                    if (File.Exists(FilePath())) File.WriteAllText(FilePath(), "", Encoding.UTF8);
+                }
+                catch (Exception) { }
+            }
+        }
+
         public static string Tail(int lines)
         {
             lock (Gate)

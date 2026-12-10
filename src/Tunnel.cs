@@ -105,6 +105,24 @@ namespace Cborchik
             }
 
             error = "handshake не получен ни на одном порту";
+            Log.Write("подключение не удалось, чищу сеть");
+            Engine.ResetNetwork();
+            return null;
+        }
+
+        public static string Adopt()
+        {
+            string[] names = Engine.ListTunnels();
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (Engine.RunState(names[i]) != "running") continue;
+                string raw;
+                if (Engine.HasHandshake(names[i], out raw))
+                {
+                    Log.Write("подобрал живой туннель: " + names[i]);
+                    return names[i];
+                }
+            }
             return null;
         }
 

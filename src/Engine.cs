@@ -235,5 +235,52 @@ namespace Cborchik
             }
             catch (Exception) { }
         }
+
+        public static string[] ListTunnels()
+        {
+            string o;
+            string sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            Exec(sc, "query type= service state= all", 15000, out o);
+            System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
+            string[] lines = o.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i].Trim();
+                const string prefix = "SERVICE_NAME: AmneziaWGTunnel$";
+                if (!ln.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                string name = ln.Substring(prefix.Length).Trim();
+                if (name.Length > 0 && !list.Contains(name)) list.Add(name);
+            }
+            return list.ToArray();
+        }
+
+        private static void PowerShell(string script)
+        {
+            try
+            {
+                string ps = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+                string o;
+                Exec(ps, "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + script + "\"", 30000, out o);
+            }
+            catch (Exception) { }
+        }
+
+        // Аварийный сброс сети: снять все туннели, убить висяковые wintun-адаптеры,
+        // вернуть dns и кеш. Вызывается при старте, при сбое подключения и по кнопке.
+        public static void ResetNetwork()
+        {
+            string[] tunnels = ListTunnels();
+            for (int i = 0; i < tunnels.Length; i++)
+            {
+                string o;
+                Uninstall(tunnels[i], out o);
+            }
+            PowerShell("Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.InterfaceDescription -like '*WireGuard*' -or $_.InterfaceDescription -like '*Amnezia*' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+            PowerShell("Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') -and $_.ServerAddresses.Count -gt 0 } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }");
+            PowerShell("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+            FlushDns();
+            Log.Write("сеть сброшена: туннелей снято " + tunnels.Length);
+        }
+
     }
 }

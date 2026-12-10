@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -12,180 +14,273 @@ namespace Cborchik
 {
     internal static class C
     {
-        public static readonly Color Bg = Color.FromArgb(6, 8, 13);
-        public static readonly Color Panel = Color.FromArgb(11, 17, 25);
-        public static readonly Color Card = Color.FromArgb(14, 22, 32);
-        public static readonly Color Neon = Color.FromArgb(34, 230, 255);
-        public static readonly Color NeonDark = Color.FromArgb(16, 92, 108);
-        public static readonly Color Magenta = Color.FromArgb(255, 43, 214);
-        public static readonly Color Text = Color.FromArgb(215, 247, 255);
-        public static readonly Color Dim = Color.FromArgb(110, 140, 153);
+        public static readonly Color BgTop = Color.FromArgb(5, 7, 15);
+        public static readonly Color BgBottom = Color.FromArgb(1, 2, 8);
+        public static readonly Color Neon = Color.FromArgb(78, 205, 196);
+        public static readonly Color Hot = Color.FromArgb(75, 255, 216);
+        public static readonly Color Text = Color.FromArgb(191, 233, 226);
+        public static readonly Color Bright = Color.FromArgb(233, 255, 251);
+        public static readonly Color Dim = Color.FromArgb(138, 160, 176);
+        public static readonly Color Faint = Color.FromArgb(93, 102, 107);
+        public static readonly Color Card = Color.FromArgb(10, 17, 24);
+        public static readonly Color Edge = Color.FromArgb(27, 58, 64);
+        public static readonly Color Purple = Color.FromArgb(138, 123, 255);
+        public static readonly Color GreenDim = Color.FromArgb(138, 170, 152);
         public static readonly Color Red = Color.FromArgb(255, 86, 110);
+        public static readonly Color Amber = Color.FromArgb(243, 201, 105);
     }
 
-    internal sealed class RoundButton : Control
+    internal static class U
     {
-        public bool Connected;
-        public bool Busy;
-        public string Main = "подключить";
-        public string Sub = "";
-        private bool _hover;
-        private float _pulse;
-
-        public RoundButton()
+        public static Color A(Color c, int alpha)
         {
+            if (alpha < 0) alpha = 0;
+            if (alpha > 255) alpha = 255;
+            return Color.FromArgb(alpha, c.R, c.G, c.B);
+        }
+
+        public static int Clamp(int v, int lo, int hi)
+        {
+            if (v < lo) return lo;
+            if (v > hi) return hi;
+            return v;
+        }
+
+        public static GraphicsPath Round(Rectangle r, int rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = rad * 2;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            if (d < 2) d = 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static string Rate(long bytesPerSec)
+        {
+            if (bytesPerSec < 0) return "—";
+            if (bytesPerSec < 1024) return bytesPerSec + " Б/с";
+            if (bytesPerSec < 1024 * 1024)
+                return (bytesPerSec / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " КБ/с";
+            return (bytesPerSec / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " МБ/с";
+        }
+
+        public static string Size(long bytes)
+        {
+            if (bytes < 0) return "—";
+            if (bytes < 1024) return bytes + " Б";
+            if (bytes < 1024L * 1024) return (bytes / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " КБ";
+            if (bytes < 1024L * 1024 * 1024) return (bytes / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " МБ";
+            return (bytes / 1073741824.0).ToString("0.00", CultureInfo.InvariantCulture) + " ГБ";
+        }
+
+        public static string Ping(long ms)
+        {
+            return ms < 0 ? "—" : ms + " мс";
+        }
+
+        public static string Uptime(TimeSpan t)
+        {
+            if (t.TotalSeconds < 0) t = TimeSpan.Zero;
+            long sec = (long)t.TotalSeconds;
+            long h = sec / 3600;
+            long m = (sec % 3600) / 60;
+            long s = sec % 60;
+            if (h > 0) return h + ":" + m.ToString("00") + ":" + s.ToString("00");
+            return m.ToString("00") + ":" + s.ToString("00");
+        }
+    }
+
+    internal sealed class Canvas : Control
+    {
+        private readonly MainForm _app;
+
+        public Canvas(MainForm app)
+        {
+            _app = app;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            Cursor = Cursors.Hand;
-            BackColor = C.Panel;
-        }
-
-        public void Pulse()
-        {
-            _pulse += 0.15f;
-            if (_pulse > 6.28f) _pulse = 0f;
-            Invalidate();
-        }
-
-        protected override void OnMouseEnter(EventArgs e)
-        {
-            _hover = true;
-            Invalidate();
-            base.OnMouseEnter(e);
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            _hover = false;
-            Invalidate();
-            base.OnMouseLeave(e);
-        }
-
-        private static int Clamp(int v)
-        {
-            if (v < 0) return 0;
-            if (v > 255) return 255;
-            return v;
+            Dock = DockStyle.Fill;
+            BackColor = C.BgBottom;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(BackColor);
-
-            int size = Math.Min(Width, Height) - 26;
-            if (size < 40) return;
-            Rectangle r = new Rectangle((Width - size) / 2, (Height - size) / 2, size, size);
-
-            Color glow = Connected ? C.Neon : (Busy ? C.Magenta : C.NeonDark);
-            if (_hover) glow = Connected ? C.Neon : C.Neon;
-
-            float wob = (float)((Math.Sin(_pulse) + 1.0) / 2.0);
-            for (int i = 8; i >= 1; i--)
-            {
-                int alpha = (int)(8 + i * 2 + (Busy || Connected ? wob * 26 : 0));
-                using (Pen p = new Pen(Color.FromArgb(Clamp(alpha), glow), 1.6f))
-                {
-                    Rectangle rr = r;
-                    rr.Inflate(i * 3, i * 3);
-                    g.DrawEllipse(p, rr);
-                }
-            }
-
-            using (LinearGradientBrush lg = new LinearGradientBrush(r, Color.FromArgb(18, 46, 58), Color.FromArgb(7, 11, 16), 90f))
-                g.FillEllipse(lg, r);
-            using (SolidBrush shadow = new SolidBrush(Color.FromArgb(70, 0, 0, 0)))
-                g.FillEllipse(shadow, new Rectangle(r.X + 3, r.Y + 5, r.Width, r.Height));
-            using (LinearGradientBrush lg = new LinearGradientBrush(r, Color.FromArgb(16, 40, 52), Color.FromArgb(8, 13, 19), 90f))
-                g.FillEllipse(lg, r);
-            using (Pen p = new Pen(glow, 3f)) g.DrawEllipse(p, r);
-
-            StringFormat sf = new StringFormat();
-            sf.Alignment = StringAlignment.Center;
-            sf.LineAlignment = StringAlignment.Center;
-
-            Font f1 = new Font("Segoe UI Semibold", 11.5f, FontStyle.Bold);
-            Font f2 = new Font("Segoe UI", 7.5f, FontStyle.Regular);
-            Rectangle txt = new Rectangle(r.X, r.Y - 12, r.Width, r.Height);
-            using (SolidBrush b = new SolidBrush(Connected ? C.Neon : C.Text))
-                g.DrawString(Main.ToUpper(), f1, b, txt, sf);
-            if (Sub.Length > 0)
-            {
-                Rectangle sub = new Rectangle(r.X, r.Y + 36, r.Width, 40);
-                using (SolidBrush b = new SolidBrush(C.Dim)) g.DrawString(Sub, f2, b, sub, sf);
-            }
-            f1.Dispose();
-            f2.Dispose();
-            sf.Dispose();
+            _app.PaintAll(e.Graphics, Width, Height);
         }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Right) _app.PointerRight(e.X, e.Y);
+            else _app.PointerDown(e.X, e.Y);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            _app.PointerMove(e.X, e.Y);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            _app.PointerWheel(e.Delta);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _app.PointerLeave();
+        }
+    }
+
+    internal sealed class Hit
+    {
+        public Rectangle R;
+        public string Id;
     }
 
     internal sealed class MainForm : Form
     {
         private enum St { Idle, Busy, Up }
 
+        private const int NavH = 54;
+
         private St _state = St.Idle;
+        private int _tab;
         private string _upName = "";
-        private string _upConf = "";
-        private string _msg = "не подключено";
+        private string _sel = "";
+        private string _ipText = "—";
 
-        private readonly Panel[] _panels = new Panel[4];
-        private readonly Button[] _nav = new Button[4];
-        private RoundButton _big;
-        private Label _lblState;
-        private Label _lblConf;
-        private Label _lblStats;
-        private Label _lblTotal;
-        private ComboBox _cmb;
-        private ListBox _lst;
-        private TextBox _log;
-        private CheckBox _chkAuto;
-        private Label _lblVer;
-        private NotifyIcon _tray;
-        private System.Windows.Forms.Timer _ui;
-        private System.Windows.Forms.Timer _anim;
-        private int _tick;
-        private int _ping = -1;
-        private int _pingBusy;
-
-        private long _prevRx;
-        private long _prevTx;
+        private long _rx, _tx, _prevRx, _prevTx;
         private DateTime _prevTs = DateTime.Now;
-        private double _down;
-        private double _up;
+        private DateTime _upSince = DateTime.Now;
+        private long _down, _up;
+        private long _peakDown, _peakUp;
+        private long _ping = -1;
+        private int _pingBusy;
+        private int _tick;
+        private int _frame;
+
+        private readonly List<Hit> _hits = new List<Hit>();
+        private string _hover = "";
+        private string _toast = "";
+        private DateTime _toastTs = DateTime.MinValue;
+        private readonly int[] _scroll = new int[4];
+        private readonly int[] _contentH = new int[4];
+
+        private Bitmap _bg;
+        private Canvas _canvas;
+        private System.Windows.Forms.Timer _anim, _ui;
+        private NotifyIcon _tray;
+        private Icon _icon;
+
+        private string _logText = "";
+        private string[] _confNames = new string[0];
+        private readonly Dictionary<string, long> _confPing = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private int _pingAllBusy;
+
+        // кеш выбранного профиля (не дёргаем диск и awg на каждый кадр)
+        private string _peerText = "—";
+        private string _preview = "—";
+        private int _pMtu = 1280, _pPort = 2408;
+        private string _pDns = "1.1.1.1, 1.0.0.1";
+
+        // график трафика
+        private readonly long[] _histDown = new long[72];
+        private readonly long[] _histUp = new long[72];
+        private int _histPos;
+
+        // матрица
+        private float[] _mx, _my, _mspd;
+        private int _mcols;
+        private Random _rnd = new Random(0xC0FFEE);
+        private const string Glyphs = "01ABCDEF<>{}[]#$%&*+/=ﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎﾃﾏｹﾒｴｶｷﾑﾕﾗｾﾈｽﾀﾇﾍ";
+
+        // звёзды
+        private float[] _sx, _sy, _sph, _sspd;
+        private int[] _sr;
+        private int _scount;
+
+        private Font fBrand, fChip, fInstr, fNode, fTraffic, fLabel, fValue, fTitle, fSub, fBtn, fNav, fMono, fMicro, fFooter, fRow;
 
         public MainForm()
         {
             Text = "vpn-cborchik";
-            ClientSize = new Size(980, 660);
-            BackColor = C.Bg;
-            ForeColor = C.Text;
-            Font = new Font("Segoe UI", 9f);
+            ClientSize = new Size(400, 780);
+            BackColor = C.BgBottom;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
+            AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            Icon = MakeIcon();
-            BuildUi();
+            DoubleBuffered = true;
+            Font = new Font("Consolas", 9f);
+
+            fBrand = new Font("Consolas", 14.25f, FontStyle.Bold);
+            fChip = new Font("Consolas", 8f, FontStyle.Bold);
+            fInstr = new Font("Consolas", 9.75f, FontStyle.Bold);
+            fNode = new Font("Consolas", 8.25f, FontStyle.Regular);
+            fTraffic = new Font("Consolas", 9.4f, FontStyle.Bold);
+            fLabel = new Font("Consolas", 6.9f, FontStyle.Regular);
+            fValue = new Font("Consolas", 7.6f, FontStyle.Bold);
+            fTitle = new Font("Consolas", 13.5f, FontStyle.Bold);
+            fSub = new Font("Consolas", 7f, FontStyle.Regular);
+            fBtn = new Font("Consolas", 7.6f, FontStyle.Bold);
+            fNav = new Font("Consolas", 7f, FontStyle.Bold);
+            fMono = new Font("Consolas", 7f, FontStyle.Regular);
+            fMicro = new Font("Consolas", 6.2f, FontStyle.Regular);
+            fFooter = new Font("Consolas", 8.25f, FontStyle.Bold);
+            fRow = new Font("Consolas", 9f, FontStyle.Bold);
+
+            _icon = MakeIcon();
+            Icon = _icon;
+
+            _canvas = new Canvas(this);
+            Controls.Add(_canvas);
             EnsureTray();
 
-            Store.EnsureSeedConfig();
-            RefreshConfigs();
-            SelectLastConf();
-            UpdateUi();
-
             _anim = new System.Windows.Forms.Timer();
-            _anim.Interval = 60;
-            _anim.Tick += delegate { if (_state != St.Idle) _big.Pulse(); };
+            _anim.Interval = 40;
+            _anim.Tick += delegate { Animate(); };
             _anim.Start();
 
             _ui = new System.Windows.Forms.Timer();
             _ui.Interval = 1000;
-            _ui.Tick += delegate { OnTick(); };
+            _ui.Tick += delegate { Tick(); };
             _ui.Start();
 
             Log.Write("--- старт ui, версия " + Program.Version() + ", движок=" + (Engine.Present() ? "ok" : "нет"));
-            Load += delegate { AutoCheckUpdate(false); };
+            Load += delegate { OnLoaded(); };
+        }
+
+        private void OnLoaded()
+        {
+            Store.EnsureSeedConfig();
+            RefreshConfs();
+            string last = Store.Get("config", "");
+            if (last.Length > 0) _sel = last;
+            if (_sel.Length == 0 && _confNames.Length > 0) _sel = _confNames[0];
+
+            string live = Tunnel.Adopt();
+            if (live != null)
+            {
+                _upName = live;
+                _state = St.Up;
+                _upSince = DateTime.Now;
+                _sel = live;
+            }
+            else
+            {
+                Engine.ResetNetwork();
+            }
+            AutoUpdate(false);
+            RefreshSelCache();
         }
 
         private Icon MakeIcon()
@@ -195,342 +290,290 @@ namespace Cborchik
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(6, 8, 13))) g.FillEllipse(b, 0, 0, 31, 31);
+                using (SolidBrush b = new SolidBrush(C.BgBottom)) g.FillEllipse(b, 0, 0, 31, 31);
                 using (Pen p = new Pen(C.Neon, 3f)) g.DrawEllipse(p, 2, 2, 27, 27);
-                using (Pen p = new Pen(C.Neon, 2f)) g.DrawArc(p, 8, 8, 15, 15, -50, 280);
+                using (Pen p = new Pen(C.Neon, 2f)) g.DrawArc(p, 8, 8, 15, 15, -60, 300);
             }
             IntPtr h = bmp.GetHicon();
             bmp.Dispose();
             return Icon.FromHandle(h);
         }
 
-        private Button NavButton(string text, int x, int w)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.SetBounds(x, 0, w, 34);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.BackColor = C.Panel;
-            b.ForeColor = C.Dim;
-            b.Font = new Font("Segoe UI Semibold", 9f);
-            b.Cursor = Cursors.Hand;
-            b.TabStop = false;
-            return b;
-        }
-
-        private Button Btn(string text, int x, int y, int w, int h)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.SetBounds(x, y, w, h);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = C.NeonDark;
-            b.FlatAppearance.BorderSize = 1;
-            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(20, 40, 50);
-            b.BackColor = C.Card;
-            b.ForeColor = C.Text;
-            b.Font = new Font("Segoe UI", 8.5f);
-            b.Cursor = Cursors.Hand;
-            return b;
-        }
-
-        private void BuildUi()
-        {
-            Panel head = new Panel();
-            head.SetBounds(0, 0, ClientSize.Width, 58);
-            head.BackColor = C.Bg;
-            Controls.Add(head);
-
-            Label title = new Label();
-            title.Text = "VPN-CBORCHIK";
-            title.Font = new Font("Segoe UI Semibold", 17f, FontStyle.Bold);
-            title.ForeColor = C.Neon;
-            title.SetBounds(18, 12, 320, 34);
-            head.Controls.Add(title);
-
-            Label sub = new Label();
-            sub.Text = "pc edition";
-            sub.Font = new Font("Consolas", 8f);
-            sub.ForeColor = C.NeonDark;
-            sub.SetBounds(212, 26, 160, 18);
-            head.Controls.Add(sub);
-
-            Label ver = new Label();
-            ver.Text = "v" + Program.Version();
-            ver.Font = new Font("Consolas", 9f);
-            ver.ForeColor = C.Dim;
-            ver.TextAlign = ContentAlignment.MiddleRight;
-            ver.SetBounds(ClientSize.Width - 120, 18, 100, 22);
-            head.Controls.Add(ver);
-
-            Panel nav = new Panel();
-            nav.SetBounds(0, 58, ClientSize.Width, 36);
-            nav.BackColor = C.Panel;
-            Controls.Add(nav);
-
-            string[] names = new string[] { "VPN", "КОНФИГИ", "ЛОГ", "НАСТРОЙКИ" };
-            int navW = ClientSize.Width / 4;
-            for (int i = 0; i < 4; i++)
-            {
-                int idx = i;
-                _nav[i] = NavButton(names[i], i * navW, navW);
-                _nav[i].Click += delegate { ShowPanel(idx); };
-                nav.Controls.Add(_nav[i]);
-            }
-            Label line = new Label();
-            line.SetBounds(0, 34, ClientSize.Width, 2);
-            line.BackColor = C.Card;
-            nav.Controls.Add(line);
-
-            Panel content = new Panel();
-            content.SetBounds(0, 94, ClientSize.Width, ClientSize.Height - 94);
-            content.BackColor = C.Bg;
-            Controls.Add(content);
-
-            for (int i = 0; i < 4; i++)
-            {
-                Panel p = new Panel();
-                p.SetBounds(0, 0, content.Width, content.Height);
-                p.BackColor = C.Bg;
-                p.Visible = false;
-                content.Controls.Add(p);
-                _panels[i] = p;
-            }
-
-            BuildVpn(_panels[0]);
-            BuildConfigs(_panels[1]);
-            BuildLog(_panels[2]);
-            BuildSettings(_panels[3]);
-            ShowPanel(0);
-        }
-
-        private void ShowPanel(int i)
-        {
-            for (int k = 0; k < 4; k++)
-            {
-                _panels[k].Visible = k == i;
-                _nav[k].ForeColor = k == i ? C.Neon : C.Dim;
-                _nav[k].BackColor = k == i ? C.Card : C.Panel;
-            }
-            if (i == 2) RefreshLog();
-        }
-
-        private void BuildVpn(Panel p)
-        {
-            _big = new RoundButton();
-            _big.SetBounds(p.Width / 2 - 115, 18, 230, 230);
-            _big.Click += delegate { Toggle(); };
-            p.Controls.Add(_big);
-
-            _lblState = new Label();
-            _lblState.Text = "не подключено";
-            _lblState.Font = new Font("Segoe UI", 11f);
-            _lblState.ForeColor = C.Dim;
-            _lblState.TextAlign = ContentAlignment.MiddleCenter;
-            _lblState.SetBounds(0, 254, p.Width, 24);
-            p.Controls.Add(_lblState);
-
-            _cmb = new ComboBox();
-            _cmb.SetBounds(p.Width / 2 - 170, 292, 260, 26);
-            _cmb.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmb.FlatStyle = FlatStyle.Flat;
-            _cmb.BackColor = C.Card;
-            _cmb.ForeColor = C.Text;
-            _cmb.Font = new Font("Consolas", 9.5f);
-            _cmb.SelectedIndexChanged += delegate { Store.Set("config", SelName()); UpdateUi(); };
-            p.Controls.Add(_cmb);
-
-            Button re = Btn("ОБНОВИТЬ", p.Width / 2 + 96, 292, 78, 26);
-            re.Font = new Font("Segoe UI", 7.5f);
-            re.Click += delegate { RefreshConfigs(); };
-            p.Controls.Add(re);
-
-            _lblConf = new Label();
-            _lblConf.Text = "конфиг";
-            _lblConf.Font = new Font("Consolas", 8f);
-            _lblConf.ForeColor = C.NeonDark;
-            _lblConf.TextAlign = ContentAlignment.MiddleCenter;
-            _lblConf.SetBounds(0, 272, p.Width, 16);
-            p.Controls.Add(_lblConf);
-
-            _lblStats = new Label();
-            _lblStats.Text = "пинг —    ↓ 0    ↑ 0";
-            _lblStats.Font = new Font("Consolas", 13f);
-            _lblStats.ForeColor = C.Neon;
-            _lblStats.TextAlign = ContentAlignment.MiddleCenter;
-            _lblStats.SetBounds(0, 340, p.Width, 30);
-            p.Controls.Add(_lblStats);
-
-            _lblTotal = new Label();
-            _lblTotal.Text = "получено 0 · отправлено 0";
-            _lblTotal.Font = new Font("Consolas", 8.5f);
-            _lblTotal.ForeColor = C.Dim;
-            _lblTotal.TextAlign = ContentAlignment.MiddleCenter;
-            _lblTotal.SetBounds(0, 372, p.Width, 20);
-            p.Controls.Add(_lblTotal);
-
-            Label hint = new Label();
-            hint.Text = "warp · amneziawg · wintun   |   конфиги: " + Store.ConfigsDir();
-            hint.Font = new Font("Consolas", 7.5f);
-            hint.ForeColor = C.NeonDark;
-            hint.TextAlign = ContentAlignment.MiddleCenter;
-            hint.SetBounds(0, p.Height - 34, p.Width, 18);
-            p.Controls.Add(hint);
-        }
-
-        private void BuildConfigs(Panel p)
-        {
-            _lst = new ListBox();
-            _lst.SetBounds(16, 16, p.Width - 260, p.Height - 40);
-            _lst.BackColor = C.Card;
-            _lst.ForeColor = C.Text;
-            _lst.BorderStyle = BorderStyle.None;
-            _lst.Font = new Font("Consolas", 10f);
-            _lst.ItemHeight = 22;
-            _lst.IntegralHeight = false;
-            _lst.DoubleClick += delegate { Toggle(); };
-            p.Controls.Add(_lst);
-
-            int x = p.Width - 228;
-            int y = 16;
-            Button imp = Btn("ИМПОРТ .CONF", x, y, 210, 30); y += 38;
-            imp.Click += delegate { ImportConf(); };
-            p.Controls.Add(imp);
-
-            Button paste = Btn("ВСТАВИТЬ ИЗ БУФЕРА", x, y, 210, 30); y += 38;
-            paste.Click += delegate { PasteConf(); };
-            p.Controls.Add(paste);
-
-            Button gen = Btn("СОЗДАТЬ WARP", x, y, 210, 30); y += 38;
-            gen.Click += delegate { GenerateWarp(); };
-            p.Controls.Add(gen);
-
-            Button show = Btn("ПОКАЗАТЬ", x, y, 210, 30); y += 38;
-            show.Click += delegate { ShowConf(); };
-            p.Controls.Add(show);
-
-            Button del = Btn("УДАЛИТЬ", x, y, 210, 30); y += 38;
-            del.Click += delegate { DeleteConf(); };
-            p.Controls.Add(del);
-
-            Button open = Btn("ОТКРЫТЬ ПАПКУ", x, y, 210, 30); y += 38;
-            open.Click += delegate { try { Process.Start("explorer.exe", Store.ConfigsDir()); } catch (Exception) { } };
-            p.Controls.Add(open);
-        }
-
-        private void BuildLog(Panel p)
-        {
-            _log = new TextBox();
-            _log.SetBounds(16, 16, p.Width - 32, p.Height - 76);
-            _log.Multiline = true;
-            _log.ReadOnly = true;
-            _log.ScrollBars = ScrollBars.Both;
-            _log.WordWrap = false;
-            _log.BackColor = C.Card;
-            _log.ForeColor = C.Text;
-            _log.BorderStyle = BorderStyle.None;
-            _log.Font = new Font("Consolas", 8.5f);
-            p.Controls.Add(_log);
-
-            Button r = Btn("ОБНОВИТЬ", 16, p.Height - 50, 120, 30);
-            r.Click += delegate { RefreshLog(); };
-            p.Controls.Add(r);
-
-            Button o = Btn("ОТКРЫТЬ ФАЙЛ", 144, p.Height - 50, 140, 30);
-            o.Click += delegate { try { Process.Start("notepad.exe", Log.FilePath()); } catch (Exception) { } };
-            p.Controls.Add(o);
-
-            Button c = Btn("КОПИРОВАТЬ", 292, p.Height - 50, 140, 30);
-            c.Click += delegate
-            {
-                try { Clipboard.SetText(_log.Text); Toast("лог в буфере"); }
-                catch (Exception ex) { Toast(ex.Message); }
-            };
-            p.Controls.Add(c);
-
-            Label path = new Label();
-            path.Text = Log.FilePath();
-            path.Font = new Font("Consolas", 7.5f);
-            path.ForeColor = C.NeonDark;
-            path.SetBounds(444, p.Height - 44, p.Width - 460, 18);
-            p.Controls.Add(path);
-        }
-
-        private void BuildSettings(Panel p)
-        {
-            _chkAuto = new CheckBox();
-            _chkAuto.Text = "автообновление с github";
-            _chkAuto.SetBounds(24, 24, 300, 24);
-            _chkAuto.ForeColor = C.Text;
-            _chkAuto.BackColor = C.Bg;
-            _chkAuto.FlatStyle = FlatStyle.Flat;
-            _chkAuto.Checked = Store.Get("autoupdate", "1") == "1";
-            _chkAuto.CheckedChanged += delegate { Store.Set("autoupdate", _chkAuto.Checked ? "1" : "0"); };
-            p.Controls.Add(_chkAuto);
-
-            Button u = Btn("ПРОВЕРИТЬ ОБНОВЛЕНИЯ", 24, 56, 220, 32);
-            u.Click += delegate { AutoCheckUpdate(true); };
-            p.Controls.Add(u);
-
-            Label repo = new Label();
-            repo.Text = "репозиторий: " + Updater.Repo;
-            repo.Font = new Font("Consolas", 8.5f);
-            repo.ForeColor = C.Dim;
-            repo.SetBounds(24, 104, 500, 20);
-            p.Controls.Add(repo);
-
-            _lblVer = new Label();
-            _lblVer.Text = "";
-            _lblVer.Font = new Font("Consolas", 8.5f);
-            _lblVer.ForeColor = C.NeonDark;
-            _lblVer.SetBounds(24, 128, 700, 20);
-            p.Controls.Add(_lblVer);
-
-            Label eng = new Label();
-            eng.Text = "движок: amneziawg (в комплекте)   |   режим: wintun tun   |   профили: warp / wireguard / amneziawg";
-            eng.Font = new Font("Consolas", 8.5f);
-            eng.ForeColor = C.Dim;
-            eng.SetBounds(24, 152, 900, 20);
-            p.Controls.Add(eng);
-
-            Label cut = new Label();
-            cut.SetBounds(24, p.Height - 96, 900, 1);
-            cut.BackColor = C.Card;
-            p.Controls.Add(cut);
-
-            Label author = new Label();
-            author.Text = "vpn-cborchik // автор: vpn-ot-cvetika";
-            author.Font = new Font("Segoe UI Semibold", 10f);
-            author.ForeColor = C.Neon;
-            author.SetBounds(24, p.Height - 78, 700, 24);
-            p.Controls.Add(author);
-
-            Label note = new Label();
-            note.Text = "запуск требует прав администратора: служба туннеля ставится системная.";
-            note.Font = new Font("Consolas", 8f);
-            note.ForeColor = C.Dim;
-            note.SetBounds(24, p.Height - 50, 800, 20);
-            p.Controls.Add(note);
-        }
-
         private void EnsureTray()
         {
             _tray = new NotifyIcon();
-            _tray.Icon = Icon;
+            _tray.Icon = _icon;
             _tray.Text = "vpn-cborchik";
             _tray.Visible = true;
             ContextMenuStrip m = new ContextMenuStrip();
-            m.Items.Add("показать", null, delegate { Show(); WindowState = FormWindowState.Normal; Activate(); });
+            m.Items.Add("показать", null, delegate { ShowUp(); });
             m.Items.Add("подключить / отключить", null, delegate { Toggle(); });
+            m.Items.Add("сбросить сеть", null, delegate { ResetNet(); });
             m.Items.Add("выход", null, delegate { CloseApp(); });
             _tray.ContextMenuStrip = m;
-            _tray.DoubleClick += delegate { Show(); WindowState = FormWindowState.Normal; Activate(); };
+            _tray.DoubleClick += delegate { ShowUp(); };
+        }
+
+        private void ShowUp()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                if (_tray != null)
+                {
+                    _tray.BalloonTipTitle = "vpn-cborchik";
+                    _tray.BalloonTipText = "свернул в трей, туннель живёт";
+                    _tray.ShowBalloonTip(2000);
+                }
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        private void CloseApp()
+        {
+            try { if (_state == St.Up && _upName.Length > 0) Tunnel.Stop(_upName); } catch (Exception) { }
+            try { Engine.FlushDns(); } catch (Exception) { }
+            try { File.Delete(Path.Combine(Store.Root(), "alive.txt")); } catch (Exception) { }
+            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+            Application.Exit();
+        }
+
+        // ---------- ввод ----------
+
+        public void PointerDown(int x, int y)
+        {
+            string id = HitAt(x, y);
+            if (id == null) return;
+            if (id.StartsWith("tab:")) { _tab = int.Parse(id.Substring(4)); if (_tab == 3) RefreshLog(); return; }
+            if (id.StartsWith("conf:"))
+            {
+                string name = id.Substring(5);
+                _sel = name;
+                Store.Set("config", _sel);
+                RefreshSelCache();
+                if (_state == St.Up)
+                {
+                    if (_upName == name) Toast("этот профиль уже подключён");
+                    else Toast("отключись, чтобы сменить профиль на " + name);
+                }
+                else Toggle();
+                return;
+            }
+            switch (id)
+            {
+                case "power": Toggle(); break;
+                case "pick": _tab = 1; break;
+                case "connect": Toggle(); break;
+                case "import": ImportConf(); break;
+                case "paste": PasteConf(); break;
+                case "warp": GenerateWarp(); break;
+                case "show": ShowConf(); break;
+                case "delete": DeleteConf(); break;
+                case "refresh": RefreshConfs(); break;
+                case "folder": OpenFolder(); break;
+                case "reset": ResetNet(); break;
+                case "ip": CheckIp(); break;
+                case "update": AutoUpdate(true); break;
+                case "logfile": OpenLog(); break;
+                case "logcopy": CopyLog(); break;
+                case "logclear": ClearLog(); break;
+                case "pingall": PingAll(); break;
+                case "params": ShowParams(); break;
+                case "autoupdate": Store.Set("autoupdate", Store.Get("autoupdate", "1") == "1" ? "0" : "1"); break;
+                case "mask": Store.Set("warp_mask", Store.Get("warp_mask", "1") == "1" ? "0" : "1"); break;
+            }
+        }
+
+        public void PointerRight(int x, int y)
+        {
+            string id = HitAt(x, y);
+            if (id != null && id.StartsWith("conf:"))
+            {
+                _sel = id.Substring(5);
+                Store.Set("config", _sel);
+                RefreshSelCache();
+                DeleteConf();
+            }
+        }
+
+        public void PointerMove(int x, int y)
+        {
+            string id = HitAt(x, y);
+            if (id != _hover)
+            {
+                _hover = id == null ? "" : id;
+                Cursor = id == null ? Cursors.Default : Cursors.Hand;
+            }
+        }
+
+        public void PointerWheel(int delta)
+        {
+            if (_tab == 0) return;
+            int view = Height - NavH;
+            int max = Math.Max(0, _contentH[_tab] - view);
+            _scroll[_tab] -= delta / 120 * 44;
+            _scroll[_tab] = U.Clamp(_scroll[_tab], 0, max);
+        }
+
+        public void PointerLeave()
+        {
+            if (_hover != "") { _hover = ""; Cursor = Cursors.Default; }
+        }
+
+        private string HitAt(int x, int y)
+        {
+            int py = y;
+            if (_tab != 0 && y < Height - NavH) py = y + _scroll[_tab];
+            for (int i = _hits.Count - 1; i >= 0; i--)
+                if (_hits[i].R.Contains(x, py)) return _hits[i].Id;
+            return null;
+        }
+
+        private void Hot(string id, Rectangle r)
+        {
+            Hit h = new Hit();
+            h.Id = id;
+            h.R = r;
+            _hits.Add(h);
+        }
+
+        // ---------- таймеры ----------
+
+        private void Animate()
+        {
+            _frame++;
+            if (!Visible) return;
+            _canvas.Invalidate();
+        }
+
+        private void Tick()
+        {
+            _tick++;
+            Heartbeat();
+            if (_tab == 3 && _tick % 2 == 0) RefreshLog();
+
+            if (_state == St.Up)
+            {
+                NetStats st = Engine.ReadStats(_upName);
+                DateTime now = DateTime.Now;
+                double sec = (now - _prevTs).TotalSeconds;
+                if (sec < 0.2) sec = 1;
+                long dr = st.Rx - _prevRx;
+                long dt = st.Tx - _prevTx;
+                if (dr < 0) dr = 0;
+                if (dt < 0) dt = 0;
+                _down = (long)(dr / sec);
+                _up = (long)(dt / sec);
+                _prevRx = st.Rx;
+                _prevTx = st.Tx;
+                _prevTs = now;
+                _rx = st.Rx;
+                _tx = st.Tx;
+                if (!st.Up) { _down = 0; _up = 0; }
+
+                if (_down > _peakDown) _peakDown = _down;
+                if (_up > _peakUp) _peakUp = _up;
+                _histDown[_histPos] = _down;
+                _histUp[_histPos] = _up;
+                _histPos = (_histPos + 1) % _histDown.Length;
+
+                if (_tick % 3 == 0 && Interlocked.CompareExchange(ref _pingBusy, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate(object o)
+                    {
+                        try { _ping = Engine.PingTcp("1.1.1.1", 443, 2500); }
+                        finally { Interlocked.Exchange(ref _pingBusy, 0); }
+                    });
+                }
+                if (_tick % 4 == 0) _peerText = PeerOf(_upName);
+                if (_tick % 5 == 0)
+                {
+                    string r = Engine.RunState(_upName);
+                    if (r != "running")
+                    {
+                        Log.Write("сторож: туннель " + _upName + " состояние " + r);
+                        _state = St.Idle;
+                        _upName = "";
+                        _down = 0;
+                        _up = 0;
+                        _ping = -1;
+                        _peerText = "—";
+                        Toast("туннель отвалился, сеть сброшена");
+                        Engine.ResetNetwork();
+                    }
+                }
+            }
+        }
+
+        private void Heartbeat()
+        {
+            try
+            {
+                string root = Store.Root();
+                File.WriteAllText(Path.Combine(root, "alive.txt"), DateTime.Now.Ticks.ToString());
+                string quit = Path.Combine(root, "quit.flag");
+                if (File.Exists(quit))
+                {
+                    try { File.Delete(quit); } catch (Exception) { }
+                    CloseApp();
+                    return;
+                }
+                string flag = Path.Combine(root, "show.flag");
+                if (File.Exists(flag))
+                {
+                    try { File.Delete(flag); } catch (Exception) { }
+                    ShowUp();
+                }
+                string tabf = Path.Combine(root, "tab.flag");
+                if (File.Exists(tabf))
+                {
+                    try
+                    {
+                        int n;
+                        if (int.TryParse(File.ReadAllText(tabf).Trim(), out n) && n >= 0 && n < 4)
+                        {
+                            _tab = n;
+                            if (n == 3) RefreshLog();
+                            _canvas.Invalidate();
+                        }
+                        File.Delete(tabf);
+                    }
+                    catch (Exception) { }
+                }
+                string scf = Path.Combine(root, "scroll.flag");
+                if (File.Exists(scf))
+                {
+                    try
+                    {
+                        int n;
+                        if (int.TryParse(File.ReadAllText(scf).Trim(), out n))
+                        {
+                            int view = Height - NavH;
+                            int max = Math.Max(0, _contentH[_tab] - view);
+                            _scroll[_tab] = U.Clamp(n, 0, max);
+                            _canvas.Invalidate();
+                        }
+                        File.Delete(scf);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            catch (Exception) { }
         }
 
         private void Toast(string s)
         {
-            _msg = s;
+            _toast = s;
+            _toastTs = DateTime.Now;
             Log.Write("ui: " + s);
             if (_tray != null)
             {
@@ -538,43 +581,124 @@ namespace Cborchik
                 _tray.BalloonTipText = s;
                 _tray.ShowBalloonTip(2500);
             }
+            if (_canvas != null) _canvas.Invalidate();
         }
 
-        private string SelName()
+        // ---------- действия ----------
+
+        private void RefreshConfs()
         {
-            return _cmb.SelectedItem == null ? "" : _cmb.SelectedItem.ToString();
+            string[] paths = Store.Configs();
+            string[] names = new string[paths.Length];
+            for (int i = 0; i < paths.Length; i++) names[i] = Path.GetFileNameWithoutExtension(paths[i]);
+            _confNames = names;
+            bool found = false;
+            for (int i = 0; i < names.Length; i++) if (names[i] == _sel) found = true;
+            if (!found) _sel = names.Length > 0 ? names[0] : "";
+            RefreshSelCache();
+        }
+
+        private void RefreshSelCache()
+        {
+            string path = SelPath();
+            _preview = Preview(path);
+            if (path != null) Params(path, out _pMtu, out _pPort, out _pDns);
+            else { _pMtu = 1280; _pPort = 2408; _pDns = "1.1.1.1, 1.0.0.1"; }
         }
 
         private string SelPath()
         {
             string[] paths = Store.Configs();
-            string name = SelName();
             for (int i = 0; i < paths.Length; i++)
-                if (string.Equals(Path.GetFileNameWithoutExtension(paths[i]), name, StringComparison.OrdinalIgnoreCase)) return paths[i];
+                if (string.Equals(Path.GetFileNameWithoutExtension(paths[i]), _sel, StringComparison.OrdinalIgnoreCase)) return paths[i];
             return paths.Length > 0 ? paths[0] : null;
         }
 
-        private void SelectLastConf()
+        private void Toggle()
         {
-            string last = Store.Get("config", "");
-            if (last.Length > 0 && _cmb.Items.Contains(last)) { _cmb.SelectedItem = last; return; }
-            if (_cmb.Items.Count > 0) _cmb.SelectedIndex = 0;
+            if (_state == St.Busy) return;
+            if (_state == St.Up) { StopAsync(); return; }
+
+            string path = SelPath();
+            if (path == null) { Toast("нет конфигов: импортируй или создай warp"); return; }
+            if (!Engine.Present()) { Toast("движок не найден: " + Engine.Dir()); return; }
+
+            _state = St.Busy;
+            _canvas.Invalidate();
+
+            Thread t = new Thread(delegate()
+            {
+                string err;
+                string tun = Tunnel.Start(path, out err);
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (tun == null)
+                    {
+                        _state = St.Idle;
+                        Toast("не подключилось: " + err);
+                        return;
+                    }
+                    _upName = tun;
+                    _sel = Path.GetFileNameWithoutExtension(path);
+                    Store.Set("config", _sel);
+                    RefreshSelCache();
+                    _state = St.Up;
+                    _upSince = DateTime.Now;
+                    _prevRx = 0;
+                    _prevTx = 0;
+                    _prevTs = DateTime.Now;
+                    _peakDown = 0;
+                    _peakUp = 0;
+                    _ping = -1;
+                    for (int i = 0; i < _histDown.Length; i++) { _histDown[i] = 0; _histUp[i] = 0; }
+                    Engine.FlushDns();
+                    Toast("подключено · " + tun);
+                    _canvas.Invalidate();
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
-        private void RefreshConfigs()
+        private void StopAsync()
         {
-            string sel = SelName();
-            _cmb.Items.Clear();
-            _lst.Items.Clear();
-            string[] paths = Store.Configs();
-            for (int i = 0; i < paths.Length; i++)
+            if (_state == St.Busy) return;
+            _state = St.Busy;
+            _canvas.Invalidate();
+            string tun = _upName;
+            Thread t = new Thread(delegate()
             {
-                string name = Path.GetFileNameWithoutExtension(paths[i]);
-                _cmb.Items.Add(name);
-                _lst.Items.Add(name);
-            }
-            if (sel.Length > 0 && _cmb.Items.Contains(sel)) _cmb.SelectedItem = sel;
-            else if (_cmb.Items.Count > 0) _cmb.SelectedIndex = 0;
+                Tunnel.Stop(tun);
+                Engine.FlushDns();
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    _upName = "";
+                    _state = St.Idle;
+                    _down = 0;
+                    _up = 0;
+                    _ping = -1;
+                    _peerText = "—";
+                    _canvas.Invalidate();
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void ResetNet()
+        {
+            Toast("сброс сети...");
+            Thread t = new Thread(delegate()
+            {
+                Engine.ResetNetwork();
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_state != St.Up) { _state = St.Idle; _upName = ""; }
+                    Toast("сеть сброшена");
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         private void ImportConf()
@@ -593,8 +717,10 @@ namespace Cborchik
                         return;
                     }
                     string path = Store.AddFromText(Path.GetFileNameWithoutExtension(d.FileName), text);
-                    RefreshConfigs();
-                    _cmb.SelectedItem = Path.GetFileNameWithoutExtension(path);
+                    RefreshConfs();
+                    _sel = Path.GetFileNameWithoutExtension(path);
+                    Store.Set("config", _sel);
+                    RefreshSelCache();
                     Toast("импортирован: " + Path.GetFileName(path));
                 }
                 catch (Exception ex) { Toast("импорт: " + ex.Message); }
@@ -612,8 +738,10 @@ namespace Cborchik
                     return;
                 }
                 string path = Store.AddFromText("paste-" + DateTime.Now.ToString("HHmmss"), text);
-                RefreshConfigs();
-                _cmb.SelectedItem = Path.GetFileNameWithoutExtension(path);
+                RefreshConfs();
+                _sel = Path.GetFileNameWithoutExtension(path);
+                Store.Set("config", _sel);
+                RefreshSelCache();
                 Toast("конфиг из буфера добавлен");
             }
             catch (Exception ex) { Toast("буфер: " + ex.Message); }
@@ -631,8 +759,10 @@ namespace Cborchik
                     string path = Store.AddFromText("warp-" + DateTime.Now.ToString("HHmmss"), conf);
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        RefreshConfigs();
-                        _cmb.SelectedItem = Path.GetFileNameWithoutExtension(path);
+                        RefreshConfs();
+                        _sel = Path.GetFileNameWithoutExtension(path);
+                        Store.Set("config", _sel);
+                        RefreshSelCache();
                         Toast("warp создан: " + Path.GetFileName(path));
                     });
                 }
@@ -649,26 +779,28 @@ namespace Cborchik
         {
             string path = SelPath();
             if (path == null) { Toast("нет конфигов"); return; }
-            Form f = new Form();
-            f.Text = Path.GetFileName(path);
-            f.ClientSize = new Size(640, 520);
-            f.BackColor = C.Card;
-            f.ForeColor = C.Text;
-            f.StartPosition = FormStartPosition.CenterParent;
-            f.Font = new Font("Segoe UI", 9f);
-            TextBox tb = new TextBox();
-            tb.Multiline = true;
-            tb.ReadOnly = true;
-            tb.ScrollBars = ScrollBars.Both;
-            tb.WordWrap = false;
-            tb.Dock = DockStyle.Fill;
-            tb.BackColor = C.Card;
-            tb.ForeColor = C.Text;
-            tb.BorderStyle = BorderStyle.None;
-            tb.Font = new Font("Consolas", 8.5f);
-            tb.Text = File.ReadAllText(path);
-            f.Controls.Add(tb);
-            f.ShowDialog(this);
+            using (Form f = new Form())
+            {
+                f.Text = Path.GetFileName(path);
+                f.ClientSize = new Size(560, 500);
+                f.BackColor = C.Card;
+                f.ForeColor = C.Text;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = fMono;
+                TextBox tb = new TextBox();
+                tb.Multiline = true;
+                tb.ReadOnly = true;
+                tb.ScrollBars = ScrollBars.Both;
+                tb.WordWrap = false;
+                tb.Dock = DockStyle.Fill;
+                tb.BackColor = C.Card;
+                tb.ForeColor = C.Text;
+                tb.BorderStyle = BorderStyle.None;
+                tb.Font = fMono;
+                tb.Text = File.ReadAllText(path);
+                f.Controls.Add(tb);
+                f.ShowDialog(this);
+            }
         }
 
         private void DeleteConf()
@@ -677,199 +809,184 @@ namespace Cborchik
             if (path == null) return;
             if (MessageBox.Show(this, "удалить " + Path.GetFileName(path) + "?", "vpn-cborchik",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            if (Engine.ServiceExists(Path.GetFileNameWithoutExtension(path)))
+            string name = Path.GetFileNameWithoutExtension(path);
+            if (Engine.ServiceExists(name))
             {
-                Tunnel.Stop(Path.GetFileNameWithoutExtension(path));
-                _state = St.Idle;
+                Tunnel.Stop(name);
+                if (_upName == name) { _state = St.Idle; _upName = ""; }
             }
             Store.Delete(path);
-            RefreshConfigs();
-            UpdateUi();
+            RefreshConfs();
             Toast("удалено");
         }
 
-        private void Toggle()
+        private void ShowParams()
         {
-            if (_state == St.Up) { StopAsync(); return; }
-            if (_state == St.Busy) return;
-
             string path = SelPath();
-            if (path == null) { Toast("нет конфигов: импортируй или создай warp"); return; }
-            if (!Engine.Present()) { Toast("движок не найден: " + Engine.Dir()); return; }
-
-            _state = St.Busy;
-            _upConf = path;
-            _msg = "подключение...";
-            UpdateUi();
-
-            Thread t = new Thread(delegate()
-            {
-                string err;
-                string tun = Tunnel.Start(path, out err);
-                BeginInvoke((MethodInvoker)delegate
-                {
-                    if (tun == null)
-                    {
-                        _state = St.Idle;
-                        _msg = err;
-                        Toast("не подключилось: " + err);
-                        UpdateUi();
-                        return;
-                    }
-                    _upName = tun;
-                    _state = St.Up;
-                    _msg = "подключено";
-                    _prevRx = 0;
-                    _prevTx = 0;
-                    _prevTs = DateTime.Now;
-                    _down = 0;
-                    _up = 0;
-                    Engine.FlushDns();
-                    Store.Set("config", Path.GetFileNameWithoutExtension(path));
-                    UpdateUi();
-                });
-            });
-            t.IsBackground = true;
-            t.Start();
+            if (path == null) { Toast("нет конфигов"); return; }
+            int mtu, port;
+            string dns;
+            Params(path, out mtu, out port, out dns);
+            MessageBox.Show(this,
+                "профиль: " + Path.GetFileNameWithoutExtension(path) + "\n" +
+                "MTU: " + mtu + "\n" +
+                "порт: " + port + "\n" +
+                "DNS: " + dns + "\n" +
+                "маскировка DPI: " + (Store.Get("warp_mask", "1") == "1" ? "вкл" : "выкл"),
+                "vpn-cborchik // параметры", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        private void StopAsync()
+        private static void Params(string path, out int mtu, out int port, out string dns)
         {
-            if (_state == St.Busy) return;
-            _state = St.Busy;
-            _msg = "отключение...";
-            UpdateUi();
-            string tun = _upName;
-            Thread t = new Thread(delegate()
-            {
-                Tunnel.Stop(tun);
-                BeginInvoke((MethodInvoker)delegate
-                {
-                    _upName = "";
-                    _state = St.Idle;
-                    _msg = "не подключено";
-                    _down = 0;
-                    _up = 0;
-                    UpdateUi();
-                });
-            });
-            t.IsBackground = true;
-            t.Start();
-        }
-
-        private void OnTick()
-        {
-            _tick++;
-            Heartbeat();
-            if (_state == St.Up)
-            {
-                NetStats st = Engine.ReadStats(_upName);
-                DateTime now = DateTime.Now;
-                double sec = (now - _prevTs).TotalSeconds;
-                if (sec < 0.2) sec = 1;
-                _down = (st.Rx - _prevRx) * 8 / 1000000.0 / sec;
-                _up = (st.Tx - _prevTx) * 8 / 1000000.0 / sec;
-                _prevRx = st.Rx;
-                _prevTx = st.Tx;
-                _prevTs = now;
-                if (!st.Up) { _down = 0; _up = 0; }
-
-                if (_tick % 3 == 0 && Interlocked.CompareExchange(ref _pingBusy, 1, 0) == 0)
-                {
-                    ThreadPool.QueueUserWorkItem(delegate(object o)
-                    {
-                        try { _ping = Engine.PingTcp("1.1.1.1", 443, 2500); }
-                        finally { Interlocked.Exchange(ref _pingBusy, 0); }
-                    });
-                }
-                if (_tick % 5 == 0)
-                {
-                    string r = Engine.RunState(_upName);
-                    if (r != "running")
-                    {
-                        Log.Write("сторож: туннель " + _upName + " состояние " + r);
-                        _state = St.Idle;
-                        _upName = "";
-                        _msg = "туннель упал";
-                        Toast("туннель отвалился");
-                        UpdateUi();
-                        return;
-                    }
-                }
-                UpdateStats(st, _down, _up);
-            }
-            else if (_state == St.Busy)
-            {
-                _big.Sub = "";
-            }
-        }
-
-        private void Heartbeat()
-        {
+            mtu = 1280;
+            port = 2408;
+            dns = "1.1.1.1, 1.0.0.1";
             try
             {
-                string root = Store.Root();
-                File.WriteAllText(Path.Combine(root, "alive.txt"), DateTime.Now.Ticks.ToString());
-                string flag = Path.Combine(root, "show.flag");
-                if (File.Exists(flag))
+                string[] lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
                 {
-                    try { File.Delete(flag); } catch (Exception) { }
-                    Show();
-                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                    Activate();
+                    string ln = lines[i].Trim();
+                    int eq = ln.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = ln.Substring(0, eq).Trim().ToLowerInvariant();
+                    string v = ln.Substring(eq + 1).Trim();
+                    if (k == "mtu")
+                    {
+                        int t;
+                        if (int.TryParse(v, out t)) mtu = t;
+                    }
+                    else if (k == "dns") dns = v;
+                    else if (k == "endpoint")
+                    {
+                        int c = v.LastIndexOf(':');
+                        if (c > 0)
+                        {
+                            int t;
+                            if (int.TryParse(v.Substring(c + 1), out t)) port = t;
+                        }
+                    }
                 }
             }
             catch (Exception) { }
         }
 
-        private static string FmtBytes(long b)
+        private static string EndpointOf(string path, out int port)
         {
-            if (b < 1024) return b + " б";
-            if (b < 1024L * 1024) return (b / 1024.0).ToString("0.0") + " кб";
-            if (b < 1024L * 1024 * 1024) return (b / 1024.0 / 1024.0).ToString("0.0") + " мб";
-            return (b / 1024.0 / 1024.0 / 1024.0).ToString("0.00") + " гб";
-        }
-
-        private void UpdateStats(NetStats st, double down, double up)
-        {
-            string ping = _ping < 0 ? "—" : _ping + " мс";
-            _lblStats.Text = "пинг " + ping + "    ↓ " + down.ToString("0.0") + "    ↑ " + up.ToString("0.0") + " мбит/с";
-            _lblTotal.Text = "получено " + FmtBytes(st.Rx) + " · отправлено " + FmtBytes(st.Tx);
-        }
-
-        private void UpdateUi()
-        {
-            if (_big == null) return;
-            _big.Connected = _state == St.Up;
-            _big.Busy = _state == St.Busy;
-            if (_state == St.Up) { _big.Main = "отключить"; _big.Sub = _upName; }
-            else if (_state == St.Busy) { _big.Main = "стоп"; _big.Sub = ""; }
-            else { _big.Main = "подключить"; _big.Sub = ""; }
-            _big.Invalidate();
-
-            if (_state == St.Up) _lblState.Text = "подключено · " + _upName;
-            else _lblState.Text = _msg;
-            _lblState.ForeColor = _state == St.Up ? C.Neon : (_state == St.Busy ? C.Magenta : C.Dim);
-
-            if (_state != St.Up)
+            port = 443;
+            try
             {
-                _lblStats.Text = "пинг —    ↓ 0    ↑ 0";
-                _lblTotal.Text = "получено 0 · отправлено 0";
+                string[] lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string ln = lines[i].Trim();
+                    if (!ln.StartsWith("endpoint", StringComparison.OrdinalIgnoreCase)) continue;
+                    int eq = ln.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string v = ln.Substring(eq + 1).Trim();
+                    int c = v.LastIndexOf(':');
+                    if (c > 0)
+                    {
+                        int t;
+                        if (int.TryParse(v.Substring(c + 1), out t)) port = t;
+                        return v.Substring(0, c).Trim('[', ']');
+                    }
+                    return v;
+                }
             }
+            catch (Exception) { }
+            return null;
+        }
 
-            if (_tray != null) _tray.Text = _state == St.Up ? "vpn-cborchik · подключено" : "vpn-cborchik · выкл";
-            if (_lblVer != null) _lblVer.Text = "версия " + Program.Version() + "   |   движок: " + (Engine.Present() ? "найден" : "нет");
+        private void PingAll()
+        {
+            if (Interlocked.CompareExchange(ref _pingAllBusy, 1, 0) != 0) return;
+            Toast("пингую профили...");
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    string[] paths = Store.Configs();
+                    for (int i = 0; i < paths.Length; i++)
+                    {
+                        string name = Path.GetFileNameWithoutExtension(paths[i]);
+                        int port;
+                        string host = EndpointOf(paths[i], out port);
+                        long ms = host == null ? -1 : Engine.PingTcp(host, port, 1800);
+                        _confPing[name] = ms;
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _pingAllBusy, 0);
+                    BeginInvoke((MethodInvoker)delegate { Toast("пинг готов"); });
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OpenFolder()
+        {
+            try { Process.Start("explorer.exe", Store.ConfigsDir()); } catch (Exception) { }
+        }
+
+        private void OpenLog()
+        {
+            try { Process.Start("notepad.exe", Log.FilePath()); } catch (Exception) { }
+        }
+
+        private void CopyLog()
+        {
+            try { Clipboard.SetText(Log.Tail(400)); Toast("лог в буфере"); }
+            catch (Exception ex) { Toast(ex.Message); }
+        }
+
+        private void ClearLog()
+        {
+            Log.Clear();
+            RefreshLog();
+            Toast("лог очищен");
         }
 
         private void RefreshLog()
         {
-            if (_log == null) return;
-            _log.Text = Log.Tail(400);
-            _log.SelectionStart = _log.TextLength;
-            _log.ScrollToCaret();
+            _logText = Log.Tail(400);
         }
 
-        private void AutoCheckUpdate(bool manual)
+        private void CheckIp()
+        {
+            if (_state != St.Up) { Toast("сначала подключись"); return; }
+            _ipText = "проверяю...";
+            Thread t = new Thread(delegate()
+            {
+                string res = "—";
+                try
+                {
+                    string trace;
+                    using (WebClientEx wc = new WebClientEx())
+                    {
+                        wc.Headers["User-Agent"] = "vpn-cborchik";
+                        trace = wc.GetText("https://www.cloudflare.com/cdn-cgi/trace");
+                    }
+                    string ip = "";
+                    bool warp = false;
+                    string[] lines = trace.Replace("\r", "").Split('\n');
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].StartsWith("ip=")) ip = lines[i].Substring(3).Trim();
+                        if (lines[i].StartsWith("warp=") && lines[i].IndexOf("on", StringComparison.OrdinalIgnoreCase) > 0) warp = true;
+                    }
+                    res = ip.Length > 0 ? ip + (warp ? " · warp" : "") : "нет ответа";
+                }
+                catch (Exception ex) { res = "ошибка: " + ex.Message; }
+                BeginInvoke((MethodInvoker)delegate { _ipText = res; });
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void AutoUpdate(bool manual)
         {
             if (!manual && Store.Get("autoupdate", "1") != "1") return;
             Thread t = new Thread(delegate()
@@ -916,33 +1033,880 @@ namespace Cborchik
             t.Start();
         }
 
-        private void CloseApp()
+        // ---------- отрисовка ----------
+
+        public void PaintAll(Graphics g, int w, int h)
+        {
+            _hits.Clear();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+
+            PaintBackdrop(g, w, h);
+
+            if (_tab != 0)
+            {
+                int view = h - NavH;
+                int max = Math.Max(0, _contentH[_tab] - view);
+                if (_scroll[_tab] > max) _scroll[_tab] = max;
+                g.SetClip(new Rectangle(0, 0, w, view));
+                g.TranslateTransform(0, -_scroll[_tab]);
+            }
+
+            if (_tab == 0) PaintVpn(g, w, h);
+            else if (_tab == 1) PaintServers(g, w, h);
+            else if (_tab == 2) PaintWarp(g, w, h);
+            else PaintSettings(g, w, h);
+
+            if (_tab != 0)
+            {
+                g.ResetTransform();
+                g.ResetClip();
+                PaintScrollbar(g, w, h);
+            }
+
+            PaintNav(g, w, h);
+            PaintToast(g, w, h);
+        }
+
+        private void EnsureBg(int w, int h)
+        {
+            if (_bg != null && _bg.Width == w && _bg.Height == h) return;
+            if (_bg != null) _bg.Dispose();
+            _bg = new Bitmap(w, h);
+
+            using (Graphics g = Graphics.FromImage(_bg))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(0, 0, w, h), C.BgTop, C.BgBottom, 90f))
+                    g.FillRectangle(lg, 0, 0, w, h);
+
+                PaintNebula(g, w / 2 - 90, (int)(h * 0.18), 420, C.Purple);
+                PaintNebula(g, w / 2 + 120, (int)(h * 0.55), 360, C.Neon);
+                PaintNebula(g, w / 2 - 140, (int)(h * 0.82), 320, C.Neon);
+
+                int hy = (int)(h * 0.62);
+                using (Pen p = new Pen(U.A(C.Neon, 22), 1f))
+                {
+                    for (int i = -10; i <= 10; i++)
+                    {
+                        float x1 = w / 2f + i * (w / 9f);
+                        g.DrawLine(p, w / 2f, hy, w / 2f + (x1 - w / 2f) * 2.6f, h + 40);
+                    }
+                    for (int i = 1; i <= 8; i++)
+                    {
+                        float t = i / 8f;
+                        int y = hy + (int)(Math.Pow(t, 1.9) * (h - hy));
+                        using (Pen hp = new Pen(U.A(C.Neon, 8 + (int)(t * 16)), 1f))
+                            g.DrawLine(hp, 0, y, w, y);
+                    }
+                }
+
+                using (Pen p = new Pen(Color.FromArgb(9, 0, 0, 0), 1f))
+                    for (int y = 0; y < h; y += 3) g.DrawLine(p, 0, y, w, y);
+
+                using (GraphicsPath vp = new GraphicsPath())
+                {
+                    vp.AddEllipse(-w / 3, -h / 3, w + 2 * (w / 3), h + 2 * (h / 3));
+                    using (PathGradientBrush pg = new PathGradientBrush(vp))
+                    {
+                        pg.CenterColor = Color.FromArgb(0, 0, 0, 0);
+                        pg.SurroundColors = new Color[] { Color.FromArgb(180, 0, 0, 0) };
+                        g.FillRectangle(pg, 0, 0, w, h);
+                    }
+                }
+            }
+
+            _mcols = Math.Max(8, w / 17);
+            _mx = new float[_mcols];
+            _my = new float[_mcols];
+            _mspd = new float[_mcols];
+            for (int i = 0; i < _mcols; i++)
+            {
+                _mx[i] = i * 17 + 4;
+                _my[i] = _rnd.Next(-h, h);
+                _mspd[i] = 1.4f + (float)_rnd.NextDouble() * 3.4f;
+            }
+
+            _scount = 90;
+            _sx = new float[_scount];
+            _sy = new float[_scount];
+            _sph = new float[_scount];
+            _sspd = new float[_scount];
+            _sr = new int[_scount];
+            for (int i = 0; i < _scount; i++)
+            {
+                _sx[i] = (float)_rnd.NextDouble() * w;
+                _sy[i] = (float)_rnd.NextDouble() * h;
+                _sph[i] = (float)_rnd.NextDouble() * 6.28f;
+                _sspd[i] = 0.02f + (float)_rnd.NextDouble() * 0.06f;
+                _sr[i] = _rnd.Next(1, 3);
+            }
+        }
+
+        private static void PaintNebula(Graphics g, int x, int y, int r, Color c)
+        {
+            using (GraphicsPath p = new GraphicsPath())
+            {
+                p.AddEllipse(x - r / 2, y - r / 2, r, r);
+                using (PathGradientBrush b = new PathGradientBrush(p))
+                {
+                    b.CenterColor = U.A(c, 26);
+                    b.SurroundColors = new Color[] { U.A(c, 0) };
+                    g.FillEllipse(b, x - r / 2, y - r / 2, r, r);
+                }
+            }
+        }
+
+        private void PaintBackdrop(Graphics g, int w, int h)
+        {
+            EnsureBg(w, h);
+            g.DrawImageUnscaled(_bg, 0, 0);
+
+            for (int i = 0; i < _scount; i++)
+            {
+                float tw = (float)((Math.Sin(_frame * _sspd[i] + _sph[i]) + 1) * 0.5);
+                int a = 40 + (int)(tw * 170);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(a, 190, 240, 255)))
+                    g.FillEllipse(b, _sx[i], _sy[i], _sr[i], _sr[i]);
+            }
+
+            using (Font mf = new Font("Consolas", 9f))
+            {
+                for (int i = 0; i < _mcols; i++)
+                {
+                    _my[i] += _mspd[i];
+                    if (_my[i] > h + 60) { _my[i] = _rnd.Next(-260, -20); _mspd[i] = 1.4f + (float)_rnd.NextDouble() * 3.4f; }
+
+                    float head = _my[i];
+                    int len = 7;
+                    StringBuilder tail = new StringBuilder();
+                    for (int k = 1; k <= len; k++) tail.Append(Glyphs[_rnd.Next(Glyphs.Length)]);
+                    using (SolidBrush tb = new SolidBrush(U.A(C.Hot, 34)))
+                        g.DrawString(tail.ToString(), mf, tb, _mx[i], head - len * 11);
+
+                    char ch = Glyphs[_rnd.Next(Glyphs.Length)];
+                    using (SolidBrush hb = new SolidBrush(U.A(C.Hot, 130)))
+                        g.DrawString(ch.ToString(), mf, hb, _mx[i], head);
+                }
+            }
+        }
+
+        private void Txt(Graphics g, string s, Font f, Color c, Rectangle r, StringAlignment al)
+        {
+            StringFormat sf = new StringFormat();
+            sf.Alignment = al;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            sf.FormatFlags |= StringFormatFlags.NoWrap;
+            using (SolidBrush b = new SolidBrush(c))
+                g.DrawString(s, f, b, new RectangleF(r.X, r.Y, r.Width, r.Height), sf);
+            sf.Dispose();
+        }
+
+        private void TextWrap(Graphics g, string s, Font f, Color c, Rectangle r, StringAlignment al)
+        {
+            StringFormat sf = new StringFormat();
+            sf.Alignment = al;
+            sf.LineAlignment = StringAlignment.Near;
+            using (SolidBrush b = new SolidBrush(c))
+                g.DrawString(s, f, b, new RectangleF(r.X, r.Y, r.Width, r.Height), sf);
+            sf.Dispose();
+        }
+
+        private void Glow(Graphics g, string s, Font f, Color c, int x, int y)
+        {
+            using (SolidBrush b = new SolidBrush(U.A(c, 36)))
+            {
+                g.DrawString(s, f, b, x - 1, y);
+                g.DrawString(s, f, b, x + 1, y);
+            }
+            using (SolidBrush b = new SolidBrush(c))
+                g.DrawString(s, f, b, x, y);
+        }
+
+        private void Card(Graphics g, Rectangle r, Color edge, int fillAlpha)
+        {
+            using (GraphicsPath p = U.Round(r, 16))
+            {
+                using (LinearGradientBrush b = new LinearGradientBrush(r, Color.FromArgb(fillAlpha, 12, 22, 28), Color.FromArgb(fillAlpha, 5, 10, 14), 90f))
+                    g.FillPath(b, p);
+                using (Pen pen = new Pen(edge, 1.2f)) g.DrawPath(pen, p);
+            }
+        }
+
+        private void Box(Graphics g, Rectangle r, bool hover, int rad)
+        {
+            using (GraphicsPath p = U.Round(r, rad))
+            {
+                using (SolidBrush b = new SolidBrush(hover ? Color.FromArgb(235, 14, 26, 32) : Color.FromArgb(200, 10, 18, 24)))
+                    g.FillPath(b, p);
+                using (Pen pen = new Pen(hover ? C.Neon : U.A(C.Edge, 210), 1f)) g.DrawPath(pen, p);
+            }
+        }
+
+        private void Button(Graphics g, string id, string text, Rectangle r, bool accent)
+        {
+            bool hover = _hover == id;
+            Hot(id, r);
+            using (GraphicsPath p = U.Round(r, 9))
+            {
+                Color top = accent ? U.A(C.Neon, hover ? 60 : 38) : U.A(C.Card, hover ? 245 : 210);
+                Color bot = accent ? U.A(C.Neon, hover ? 30 : 16) : U.A(C.Card, hover ? 235 : 190);
+                using (LinearGradientBrush b = new LinearGradientBrush(r, top, bot, 90f)) g.FillPath(b, p);
+                Color edge = accent ? U.A(C.Neon, hover ? 255 : 200) : (hover ? C.Neon : C.Edge);
+                using (Pen pen = new Pen(edge, 1f)) g.DrawPath(pen, p);
+            }
+            Txt(g, text, fBtn, accent ? C.Hot : (hover ? C.Text : C.Dim), r, StringAlignment.Center);
+        }
+
+        private void ToggleRow(Graphics g, string id, string label, bool on, Rectangle r)
+        {
+            bool hover = _hover == id;
+            Hot(id, r);
+            Box(g, r, hover, 9);
+            Txt(g, label, fBtn, C.Text, new Rectangle(r.X + 12, r.Y, r.Width - 76, r.Height), StringAlignment.Near);
+
+            Rectangle pill = new Rectangle(r.Right - 52, r.Y + r.Height / 2 - 9, 38, 18);
+            using (GraphicsPath p = U.Round(pill, 9))
+            {
+                using (SolidBrush b = new SolidBrush(on ? U.A(C.Neon, 210) : U.A(C.Faint, 130))) g.FillPath(b, p);
+            }
+            int kx = on ? pill.Right - 16 : pill.X + 2;
+            using (SolidBrush b = new SolidBrush(on ? C.BgBottom : C.Dim)) g.FillEllipse(b, kx, pill.Y + 2, 14, 14);
+        }
+
+        private void SectionTitle(Graphics g, string s, int x, int y)
+        {
+            Glow(g, s, fTitle, C.Neon, x, y);
+        }
+
+        // ---------- ВПН ----------
+
+        private void PaintVpn(Graphics g, int w, int h)
+        {
+            int cx = w / 2;
+            Rectangle card = new Rectangle(16, 10, w - 32, 510);
+            Color edge = _state == St.Up ? U.A(C.Hot, 120) : U.A(C.Neon, 70);
+            Card(g, card, edge, 216);
+
+            // шапка карточки
+            Glow(g, "vpn-cborchik", fBrand, C.Text, 30, 20);
+
+            string status;
+            Color chipEdge, chipText;
+            if (_state == St.Up) { status = "Подключено"; chipEdge = C.Hot; chipText = C.Bright; }
+            else if (_state == St.Busy) { status = "Подключение…"; chipEdge = C.Amber; chipText = C.Bright; }
+            else { status = "Отключено"; chipEdge = U.A(C.Neon, 120); chipText = C.Text; }
+            Rectangle chip = new Rectangle(card.Right - 14 - 92, 21, 92, 24);
+            using (GraphicsPath p = U.Round(chip, 12))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(chipEdge, 22))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(chipEdge, 200), 1f)) g.DrawPath(pen, p);
+            }
+            Txt(g, status, fChip, chipText, chip, StringAlignment.Center);
+
+            // круглая кнопка
+            PaintDial(g, cx, 154, 100);
+
+            string instr;
+            if (_state == St.Up) instr = "Нажмите для отключения";
+            else if (_state == St.Busy) instr = "устанавливаю защищённый канал...";
+            else instr = "нажми кнопку, чтобы подключиться";
+            Txt(g, instr, fInstr, C.Text, new Rectangle(16, 258, w - 32, 18), StringAlignment.Center);
+
+            string node;
+            if (_state == St.Up) node = "сервер: " + _peerText;
+            else node = _sel.Length > 0 ? _sel : "Автоматически";
+            Hot("pick", new Rectangle(16, 276, w - 32, 20));
+            Txt(g, node, fNode, C.Neon, new Rectangle(16, 278, w - 32, 18), StringAlignment.Center);
+
+            // трафик
+            string l1, l2;
+            if (_state == St.Up)
+            {
+                l1 = "↓ " + U.Rate(_down) + "   ↑ " + U.Rate(_up) + (_ping >= 0 ? "   пинг " + _ping + " мс" : "");
+                l2 = "всего ↓ " + U.Size(_rx) + "   ↑ " + U.Size(_tx);
+            }
+            else { l1 = "—"; l2 = "всего ↓ —   ↑ —"; }
+            Txt(g, l1, fTraffic, C.Hot, new Rectangle(16, 300, w - 32, 19), StringAlignment.Center);
+            Txt(g, l2, fNode, C.GreenDim, new Rectangle(16, 319, w - 32, 18), StringAlignment.Center);
+
+            PaintGraph(g, new Rectangle(30, 342, w - 60, 46));
+
+            using (Pen p = new Pen(Color.FromArgb(51, 34, 255, 208), 1f))
+                g.DrawLine(p, 30, 400, w - 30, 400);
+
+            // сессия
+            Txt(g, "СЕССИЯ", fLabel, Color.FromArgb(255, 106, 114, 120), new Rectangle(30, 407, 150, 16), StringAlignment.Near);
+            string sstate = _state == St.Up ? "ONLINE" : (_state == St.Busy ? "LINK…" : "OFFLINE");
+            Color ssc = _state == St.Up ? C.Hot : (_state == St.Busy ? C.Amber : Color.FromArgb(255, 106, 114, 120));
+            Txt(g, sstate, fLabel, ssc, new Rectangle(w - 130, 407, 100, 16), StringAlignment.Far);
+
+            long upSec = _state == St.Up ? (long)(DateTime.Now - _upSince).TotalSeconds : 0;
+            string uptime = _state == St.Up ? U.Uptime(DateTime.Now - _upSince) : "—";
+            string channel = _state == St.Up ? "WARP / WG" : "—";
+            string avg = "—";
+            if (_state == St.Up && upSec >= 2)
+                avg = "↓ " + U.Rate(_rx / upSec) + "  ↑ " + U.Rate(_tx / upSec);
+            string peak = _state == St.Up ? "↓ " + U.Rate(_peakDown) + "  ↑ " + U.Rate(_peakUp) : "—";
+            string rx = _state == St.Up ? U.Size(_rx) : "—";
+            string tx = _state == St.Up ? U.Size(_tx) : "—";
+            string peer = _state == St.Up ? _peerText : "—";
+
+            int lx = 30, lw = 150, rxc = 210, rw = w - 240;
+            SessionRow(g, lx, 427, lw, "ВРЕМЯ", uptime, C.Hot);
+            SessionRow(g, lx, 447, lw, "КАНАЛ", channel, C.GreenDim);
+            SessionRow(g, lx, 467, lw, "СРЕДНЯЯ", avg, C.GreenDim);
+            SessionRow(g, rxc, 427, rw, "ПРИНЯТО", rx, C.Hot);
+            SessionRow(g, rxc, 447, rw, "ОТПРАВЛЕНО", tx, C.Purple);
+            SessionRow(g, rxc, 467, rw, "ПИК", peak, C.GreenDim);
+
+            Txt(g, "ПИР", fLabel, C.Faint, new Rectangle(30, 489, 60, 14), StringAlignment.Near);
+            Txt(g, peer, fLabel, C.GreenDim, new Rectangle(90, 489, w - 120, 14), StringAlignment.Far);
+
+            // проверка ip (по нажатию на нижнюю полоску)
+            Rectangle ipr = new Rectangle(30, 498, w - 60, 16);
+            Hot("ip", ipr);
+            Txt(g, "проверка ip: " + _ipText, fMicro, _hover == "ip" ? C.Neon : C.Faint, ipr, StringAlignment.Center);
+        }
+
+        private void SessionRow(Graphics g, int x, int y, int w, string label, string val, Color vc)
+        {
+            Txt(g, label, fLabel, C.Faint, new Rectangle(x, y, w / 2, 15), StringAlignment.Near);
+            Txt(g, val, fValue, val == "—" ? C.Faint : vc, new Rectangle(x + w / 2, y, w - w / 2, 15), StringAlignment.Far);
+        }
+
+        private string PeerOf(string tunnel)
         {
             try
             {
-                if (_state == St.Up) Tunnel.Stop(_upName);
+                string raw = Engine.Show(tunnel);
+                string[] lines = raw.Replace("\r", "").Split('\n');
+                string hs = "";
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string ln = lines[i].Trim();
+                    if (ln.StartsWith("endpoint:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string ep = ln.Substring(9).Trim();
+                        int colon = ep.LastIndexOf(':');
+                        if (colon > 0) return ep.Substring(0, colon);
+                        return ep;
+                    }
+                    if (ln.StartsWith("latest handshake:", StringComparison.OrdinalIgnoreCase))
+                        hs = ln.Substring(17).Trim();
+                }
+                if (hs.Length > 0) return hs;
             }
             catch (Exception) { }
-            try { File.Delete(Path.Combine(Store.Root(), "alive.txt")); } catch (Exception) { }
-            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
-            Application.Exit();
+            return "—";
         }
 
-        protected override void OnFormClosing(FormClosingEventArgs e)
+        private void PaintDial(Graphics g, int cx, int cy, int r)
         {
-            if (e.CloseReason == CloseReason.UserClosing)
+            Rectangle hit = new Rectangle(cx - r - 14, cy - r - 14, (r + 14) * 2, (r + 14) * 2);
+            Hot("power", hit);
+            bool hover = _hover == "power";
+
+            float pulse = (float)((Math.Sin(_frame * 0.06) + 1) * 0.5);
+            Color glow = _state == St.Up ? C.Hot : (_state == St.Busy ? C.Amber : C.Neon);
+            int baseA = _state == St.Idle ? 24 : 44;
+            int ri = r + 18;
+            for (int i = 12; i >= 1; i--)
             {
-                e.Cancel = true;
-                Hide();
-                if (_tray != null)
-                {
-                    _tray.BalloonTipTitle = "vpn-cborchik";
-                    _tray.BalloonTipText = "свернул в трей, туннель живёт";
-                    _tray.ShowBalloonTip(2000);
-                }
-                return;
+                int a = (int)(baseA * (i / 12f) + (hover ? 16 : 0));
+                using (Pen p = new Pen(U.A(glow, a), 1.3f))
+                    g.DrawEllipse(p, cx - ri - i * 2, cy - ri - i * 2, (ri + i * 2) * 2, (ri + i * 2) * 2);
             }
-            base.OnFormClosing(e);
+
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(210, 6, 10, 14)))
+                g.FillEllipse(b, cx - r - 8, cy - r - 8, (r + 8) * 2, (r + 8) * 2);
+            using (Pen p = new Pen(U.A(glow, _state == St.Idle ? 70 : 110), 1.4f))
+                g.DrawEllipse(p, cx - r - 8, cy - r - 8, (r + 8) * 2, (r + 8) * 2);
+
+            int orad = r + 16;
+            for (int i = 0; i < 36; i++)
+            {
+                double a1 = (_frame * (_state == St.Up ? 1.8 : 0.8) + i * 10) * Math.PI / 180.0;
+                double a2 = a1 + 4 * Math.PI / 180.0;
+                int alpha = 30 + (int)(Math.Abs(Math.Sin(a1)) * 150);
+                using (Pen p = new Pen(U.A(glow, alpha), 2f))
+                    g.DrawArc(p, cx - orad, cy - orad, orad * 2, orad * 2, (float)(a1 * 180 / Math.PI), (float)((a2 - a1) * 180 / Math.PI));
+            }
+
+            if (_state == St.Busy)
+            {
+                using (Pen p = new Pen(U.A(C.Amber, 220), 3f))
+                    g.DrawArc(p, cx - r + 6, cy - r + 6, (r - 6) * 2, (r - 6) * 2, _frame * 6f, 110);
+            }
+            else if (_state == St.Up)
+            {
+                using (Pen p = new Pen(U.A(C.Hot, 180 + (int)(pulse * 60)), 2.2f))
+                    g.DrawArc(p, cx - r + 6, cy - r + 6, (r - 6) * 2, (r - 6) * 2, -90, 360);
+            }
+
+            int orr = 67;
+            using (Pen p = new Pen(U.A(glow, _state == St.Idle ? 90 : 170), 1.2f))
+                g.DrawEllipse(p, cx - orr, cy - orr, orr * 2, orr * 2);
+
+            int mid = 54;
+            using (Pen p = new Pen(U.A(glow, _state == St.Idle ? 100 : 180), 1f))
+                g.DrawEllipse(p, cx - mid, cy - mid, mid * 2, mid * 2);
+
+            int bodyR = 41;
+            using (GraphicsPath p = new GraphicsPath())
+            {
+                p.AddEllipse(cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2);
+                using (PathGradientBrush pg = new PathGradientBrush(p))
+                {
+                    pg.CenterColor = Color.FromArgb(255, 13, 28, 34);
+                    pg.SurroundColors = new Color[] { Color.FromArgb(255, 4, 7, 11) };
+                    g.FillEllipse(pg, cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2);
+                }
+                using (Pen pen = new Pen(U.A(glow, _state == St.Idle ? 130 : 220), 1.6f))
+                    g.DrawEllipse(pen, cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2);
+            }
+
+            int irc = 15;
+            using (Pen p = new Pen(glow, 4f))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                g.DrawArc(p, cx - irc, cy - irc + 2, irc * 2, irc * 2, -55, 290);
+            }
+            using (Pen p = new Pen(glow, 4f))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                g.DrawLine(p, cx, cy - irc - 3, cx, cy - 4);
+            }
+        }
+
+        private void PaintGraph(Graphics g, Rectangle r)
+        {
+            using (GraphicsPath p = U.Round(r, 8))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 160), 1f)) g.DrawPath(pen, p);
+            }
+
+            for (int k = 0; k < 3; k++)
+            {
+                int y = r.Y + 8 + k * (r.Height - 16) / 2;
+                using (Pen pen = new Pen(U.A(C.Edge, 70), 1f))
+                    g.DrawLine(pen, r.X + 6, y, r.Right - 6, y);
+            }
+
+            long max = 1;
+            for (int i = 0; i < _histDown.Length; i++)
+            {
+                if (_histDown[i] > max) max = _histDown[i];
+                if (_histUp[i] > max) max = _histUp[i];
+            }
+            if (_peakDown > max) max = _peakDown;
+            if (_peakUp > max) max = _peakUp;
+
+            DrawSeries(g, r, _histUp, max, U.A(C.Purple, 200), false);
+            DrawSeries(g, r, _histDown, max, U.A(C.Hot, 220), true);
+        }
+
+        private void DrawSeries(Graphics g, Rectangle r, long[] data, long max, Color c, bool fill)
+        {
+            int n = data.Length;
+            PointF[] pts = new PointF[n];
+            for (int i = 0; i < n; i++)
+            {
+                int idx = (_histPos + i) % n;
+                float x = r.X + 6 + (r.Width - 12) * i / (float)(n - 1);
+                float y = r.Bottom - 6 - (float)data[idx] / max * (r.Height - 14);
+                pts[i] = new PointF(x, y);
+            }
+            if (fill)
+            {
+                using (GraphicsPath p = new GraphicsPath())
+                {
+                    p.AddLines(pts);
+                    p.AddLine(r.Right - 6, r.Bottom - 6, r.X + 6, r.Bottom - 6);
+                    p.CloseFigure();
+                    using (LinearGradientBrush b = new LinearGradientBrush(r, U.A(c, 60), U.A(c, 0), 90f))
+                        g.FillPath(b, p);
+                }
+            }
+            using (Pen pen = new Pen(c, 1.4f)) g.DrawLines(pen, pts);
+        }
+
+        // ---------- СЕРВЕРЫ ----------
+
+        private void PaintServers(Graphics g, int w, int h)
+        {
+            SectionTitle(g, "СЕРВЕРЫ", 20, 16);
+            Txt(g, "движок БС недоступен на x64", fSub, C.Faint, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
+            Txt(g, "свои конфиги — во вкладке WARP", fSub, C.Neon, new Rectangle(20, 58, w - 40, 14), StringAlignment.Near);
+
+            Rectangle selBox = new Rectangle(16, 80, w - 32, 56);
+            Box(g, selBox, false, 12);
+            Txt(g, "ВЫБРАННЫЙ СЕРВЕР", fMicro, C.Faint, new Rectangle(selBox.X + 12, selBox.Y + 6, 160, 12), StringAlignment.Near);
+            string title = _sel.Length > 0 ? _sel : "Автоматически";
+            Txt(g, title, fValue, C.Bright, new Rectangle(selBox.X + 12, selBox.Y + 22, selBox.Width - 90, 22), StringAlignment.Near);
+            long sp;
+            string pingTxt = _confPing.TryGetValue(_sel, out sp) ? U.Ping(sp) : "—";
+            Txt(g, pingTxt, fNode, C.Neon, new Rectangle(selBox.Right - 78, selBox.Y + 12, 66, 16), StringAlignment.Far);
+            Txt(g, _state == St.Up ? "ONLINE" : "OFFLINE", fMicro, _state == St.Up ? C.Hot : C.Faint,
+                new Rectangle(selBox.Right - 78, selBox.Y + 30, 66, 16), StringAlignment.Far);
+
+            Txt(g, "ВСЕ СЕРВЕРЫ", fBtn, C.Text, new Rectangle(20, 146, 180, 24), StringAlignment.Near);
+            Button(g, "pingall", "ПИНГ ВСЕХ", new Rectangle(w - 126, 142, 110, 28), false);
+
+            string extra = _pingAllBusy == 1 ? "проверяю задержки..." : "профилей: " + _confNames.Length + " · тап — подключить · правый клик — удалить";
+            Txt(g, extra, fMicro, C.Faint, new Rectangle(20, 172, w - 40, 12), StringAlignment.Near);
+
+            int listY = 190;
+            int rowH = 58;
+            int count = Math.Max(1, _confNames.Length);
+            Rectangle listRect = new Rectangle(16, listY, w - 32, count * rowH + 8);
+            using (GraphicsPath p = U.Round(listRect, 12))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 140), 1f)) g.DrawPath(pen, p);
+            }
+
+            if (_confNames.Length == 0)
+            {
+                Txt(g, "профилей нет", fValue, C.Dim, new Rectangle(listRect.X, listRect.Y + 24, listRect.Width, 18), StringAlignment.Center);
+                Txt(g, "создай WARP во вкладке WARP", fMicro, C.Faint, new Rectangle(listRect.X, listRect.Y + 44, listRect.Width, 14), StringAlignment.Center);
+            }
+
+            for (int i = 0; i < _confNames.Length; i++)
+            {
+                int y = listY + 4 + i * rowH;
+                Rectangle row = new Rectangle(listRect.X + 6, y, listRect.Width - 12, rowH - 6);
+                string name = _confNames[i];
+                bool sel = name == _sel;
+                bool hov = _hover == "conf:" + name;
+                Hot("conf:" + name, row);
+
+                if (sel || hov)
+                {
+                    using (SolidBrush b = new SolidBrush(sel ? U.A(C.Neon, 28) : U.A(C.Neon, 12))) g.FillRectangle(b, row);
+                    using (SolidBrush b = new SolidBrush(sel ? C.Neon : U.A(C.Neon, 90))) g.FillRectangle(b, row.X, row.Y + 6, 2, row.Height - 12);
+                }
+
+                bool live = _state == St.Up && _upName == name;
+                Txt(g, name, fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 14, row.Y + 6, row.Width - 100, 22), StringAlignment.Near);
+                Txt(g, live ? "ONLINE · профиль" : "профиль · wireguard / amneziawg", fMicro, live ? C.Hot : C.Faint,
+                    new Rectangle(row.X + 14, row.Y + 28, row.Width - 100, 14), StringAlignment.Near);
+
+                long pv;
+                Txt(g, _confPing.TryGetValue(name, out pv) ? U.Ping(pv) : "—", fNode,
+                    _confPing.ContainsKey(name) ? C.Neon : C.Faint,
+                    new Rectangle(row.Right - 80, row.Y + 14, 66, 18), StringAlignment.Far);
+            }
+
+            int by = listY + count * rowH + 16;
+            Button(g, "warp", "СОЗДАТЬ WARP", new Rectangle(16, by, 138, 34), true);
+            Button(g, "paste", "ИЗ БУФЕРА", new Rectangle(162, by, 110, 34), false);
+            Button(g, "import", "ИЗ ФАЙЛА", new Rectangle(280, by, w - 296, 34), false);
+
+            _contentH[1] = by + 34 + 16;
+        }
+
+        // ---------- WARP ----------
+
+        private void PaintWarp(Graphics g, int w, int h)
+        {
+            SectionTitle(g, "WARP // AMNEZIAWG", 20, 16);
+            Txt(g, "сгенерируй новый бесплатный WARP-ключ Cloudflare", fSub, C.Faint, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
+            Txt(g, "и подключайся в один тап", fSub, C.Faint, new Rectangle(20, 58, w - 40, 14), StringAlignment.Near);
+
+            int mtu = _pMtu, port = _pPort;
+            string dns = _pDns;
+
+            Rectangle pr = new Rectangle(16, 80, w - 32, 30);
+            Box(g, pr, false, 10);
+            Txt(g, "параметры: MTU " + mtu + " · порт " + port + " · DNS " + dns, fMicro, C.GreenDim,
+                new Rectangle(pr.X + 10, pr.Y, pr.Width - 20, pr.Height), StringAlignment.Center);
+
+            Button(g, "warp", "⚡ СГЕНЕРИРОВАТЬ WARP", new Rectangle(16, 118, 224, 42), true);
+            Button(g, "params", "ПАРАМЕТРЫ", new Rectangle(248, 118, w - 264, 42), false);
+
+            string status;
+            if (_state == St.Up) status = "подключено · " + _upName;
+            else if (_sel.Length > 0) status = "профиль: " + _sel;
+            else status = "ключ не сгенерирован";
+            Txt(g, status, fMicro, _state == St.Up ? C.Hot : C.Dim, new Rectangle(20, 166, w - 40, 16), StringAlignment.Near);
+
+            Txt(g, "КОНФИГ", fMicro, C.Faint, new Rectangle(20, 188, 120, 12), StringAlignment.Near);
+            string preview = _preview;
+            using (GraphicsPath p = U.Round(new Rectangle(16, 204, w - 32, 92), 12))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 170), 1f)) g.DrawPath(pen, p);
+            }
+            TextWrap(g, preview, fMicro, C.GreenDim, new Rectangle(26, 212, w - 52, 80), StringAlignment.Near);
+
+            bool up = _state == St.Up;
+            Button(g, "connect", up ? "ОТКЛЮЧИТЬСЯ ОТ WARP" : "ПОДКЛЮЧИТЬСЯ К WARP", new Rectangle(16, 304, w - 32, 42), true);
+
+            using (Pen p = new Pen(U.A(C.Edge, 170), 1f))
+                g.DrawLine(p, 20, 360, w - 20, 360);
+
+            Txt(g, "свой AmneziaWG / WireGuard конфиг — только из файла", fMicro, C.Dim,
+                new Rectangle(20, 368, w - 40, 14), StringAlignment.Center);
+            Button(g, "import", "ЗАГРУЗИТЬ КОНФИГ ИЗ ФАЙЛА", new Rectangle(16, 388, w - 32, 38), false);
+            Button(g, "paste", "ВСТАВИТЬ ИЗ БУФЕРА", new Rectangle(16, 432, w - 32, 34), false);
+
+            Txt(g, "МОИ WARP", fBtn, C.Text, new Rectangle(20, 478, 150, 20), StringAlignment.Near);
+            Txt(g, "тап — подключить · правый клик — удалить", fMicro, C.Faint,
+                new Rectangle(20, 496, w - 40, 12), StringAlignment.Near);
+
+            string[] warps = WarpNames();
+            int listY = 514;
+            int rowH = 52;
+            int count = Math.Max(1, warps.Length);
+            Rectangle listRect = new Rectangle(16, listY, w - 32, count * rowH + 8);
+            using (GraphicsPath p = U.Round(listRect, 12))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 140), 1f)) g.DrawPath(pen, p);
+            }
+            if (warps.Length == 0)
+            {
+                Txt(g, "ключей нет · сгенерируй выше", fMicro, C.Faint,
+                    new Rectangle(listRect.X, listRect.Y + 20, listRect.Width, 16), StringAlignment.Center);
+            }
+            for (int i = 0; i < warps.Length; i++)
+            {
+                int y = listY + 4 + i * rowH;
+                Rectangle row = new Rectangle(listRect.X + 6, y, listRect.Width - 12, rowH - 6);
+                bool sel = warps[i] == _sel;
+                bool hov = _hover == "conf:" + warps[i];
+                Hot("conf:" + warps[i], row);
+                if (sel || hov)
+                {
+                    using (SolidBrush b = new SolidBrush(sel ? U.A(C.Neon, 28) : U.A(C.Neon, 12))) g.FillRectangle(b, row);
+                    using (SolidBrush b = new SolidBrush(sel ? C.Neon : U.A(C.Neon, 90))) g.FillRectangle(b, row.X, row.Y + 6, 2, row.Height - 12);
+                }
+                bool live = _state == St.Up && _upName == warps[i];
+                Txt(g, warps[i], fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 14, row.Y + 6, row.Width - 100, 20), StringAlignment.Near);
+                Txt(g, live ? "ONLINE" : "warp / amneziawg", fMicro, live ? C.Hot : C.Faint,
+                    new Rectangle(row.X + 14, row.Y + 25, row.Width - 100, 12), StringAlignment.Near);
+                Txt(g, live ? "ON" : "OFF", fMicro, live ? C.Hot : C.Faint,
+                    new Rectangle(row.Right - 56, row.Y + 14, 42, 14), StringAlignment.Far);
+            }
+
+            int by = listY + count * rowH + 12;
+            Button(g, "show", "ПОКАЗАТЬ", new Rectangle(16, by, 112, 34), false);
+            Button(g, "delete", "УДАЛИТЬ", new Rectangle(136, by, 112, 34), false);
+            Button(g, "folder", "ПАПКА", new Rectangle(256, by, w - 272, 34), false);
+
+            _contentH[2] = by + 34 + 16;
+        }
+
+        private string[] WarpNames()
+        {
+            List<string> l = new List<string>();
+            for (int i = 0; i < _confNames.Length; i++)
+            {
+                string n = _confNames[i].ToLowerInvariant();
+                if (n.IndexOf("warp", StringComparison.Ordinal) >= 0 || n.IndexOf("awg", StringComparison.Ordinal) >= 0)
+                    l.Add(_confNames[i]);
+            }
+            return l.ToArray();
+        }
+
+        private string Preview(string path)
+        {
+            if (path == null) return "—";
+            try
+            {
+                string[] lines = File.ReadAllLines(path);
+                StringBuilder sb = new StringBuilder();
+                int shown = 0;
+                for (int i = 0; i < lines.Length && shown < 6; i++)
+                {
+                    string ln = lines[i];
+                    if (ln.Trim().Length == 0) continue;
+                    int eq = ln.IndexOf('=');
+                    if (eq > 0 && ln.Substring(0, eq).Trim().Equals("PrivateKey", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string v = ln.Substring(eq + 1).Trim();
+                        if (v.Length > 8) v = v.Substring(0, 6) + "…" + v.Substring(v.Length - 4, 4);
+                        ln = ln.Substring(0, eq + 1) + " " + v;
+                    }
+                    sb.AppendLine(ln.Length > 46 ? ln.Substring(0, 46) + "…" : ln);
+                    shown++;
+                }
+                return sb.ToString();
+            }
+            catch (Exception) { return "—"; }
+        }
+
+        // ---------- НАСТРОЙКИ ----------
+
+        private void PaintSettings(Graphics g, int w, int h)
+        {
+            SectionTitle(g, "НАСТРОЙКИ // СИСТЕМА", 20, 16);
+            Txt(g, "диагностика ядра · свои серверы — во вкладке WARP", fSub, C.Faint,
+                new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
+
+            Rectangle core = new Rectangle(16, 66, w - 32, 88);
+            Box(g, core, false, 12);
+            Txt(g, "CORE  AMNEZIAWG " + (Engine.Present() ? "· найден" : "· нет"), fMicro, C.GreenDim,
+                new Rectangle(core.X + 12, core.Y + 10, core.Width - 24, 16), StringAlignment.Near);
+            Txt(g, "TUN   WINTUN → WARP / WIREGUARD", fMicro, C.GreenDim,
+                new Rectangle(core.X + 12, core.Y + 32, core.Width - 24, 16), StringAlignment.Near);
+            Txt(g, "UI    vpn-cborchik · pc edition", fMicro, C.GreenDim,
+                new Rectangle(core.X + 12, core.Y + 54, core.Width - 24, 16), StringAlignment.Near);
+
+            Button(g, "update", "ОБНОВИТЬ С ГИТХАБА", new Rectangle(16, 166, 224, 40), true);
+            Txt(g, "обновление: " + (Store.Get("autoupdate", "1") == "1" ? "авто" : "выкл"), fMicro, C.Faint,
+                new Rectangle(248, 166, w - 264, 40), StringAlignment.Near);
+
+            ToggleRow(g, "autoupdate", "АВТООБНОВЛЕНИЕ", Store.Get("autoupdate", "1") == "1", new Rectangle(16, 216, w - 32, 42));
+            ToggleRow(g, "mask", "DPI-МАСКИРОВКА (AMNEZIAWG)", Store.Get("warp_mask", "1") == "1", new Rectangle(16, 264, w - 32, 42));
+
+            Button(g, "logcopy", "СКОПИРОВАТЬ ЛОГ", new Rectangle(16, 318, 176, 36), false);
+            Button(g, "logclear", "ОЧИСТИТЬ", new Rectangle(208, 318, w - 224, 36), false);
+            Button(g, "logfile", "ОТКРЫТЬ ФАЙЛ ЛОГА", new Rectangle(16, 360, w - 32, 34), false);
+
+            Rectangle logr = new Rectangle(16, 402, w - 32, 214);
+            using (GraphicsPath p = U.Round(logr, 12))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 170), 1f)) g.DrawPath(pen, p);
+            }
+            string[] lines = _logText.Replace("\r", "").Split('\n');
+            using (Font lf = new Font("Consolas", 6.3f))
+            {
+                int maxLines = (logr.Height - 16) / 12;
+                int start = lines.Length - maxLines;
+                if (start < 0) start = 0;
+                int y = logr.Y + 8;
+                for (int i = start; i < lines.Length && y < logr.Bottom - 12; i++)
+                {
+                    if (lines[i].Length == 0) { y += 12; continue; }
+                    using (SolidBrush b = new SolidBrush(C.Dim))
+                        g.DrawString(lines[i].Length > 60 ? lines[i].Substring(0, 60) : lines[i], lf, b, logr.X + 9, y);
+                    y += 12;
+                }
+            }
+
+            int y2 = 632;
+            Txt(g, "движок: " + Engine.Dir(), fMicro, C.Faint, new Rectangle(20, y2, w - 40, 14), StringAlignment.Near);
+            Txt(g, "репозиторий: " + Updater.Repo, fMicro, C.Faint, new Rectangle(20, y2 + 16, w - 40, 14), StringAlignment.Near);
+            Txt(g, "лог: " + Log.FilePath(), fMicro, C.Faint, new Rectangle(20, y2 + 32, w - 40, 14), StringAlignment.Near);
+
+            Button(g, "reset", "СБРОСИТЬ СЕТЬ", new Rectangle(16, 694, w - 32, 36), false);
+
+            Txt(g, "vpn-cborchik  //  автор: vpn-ot-cvetika", fFooter, U.A(C.Neon, 220),
+                new Rectangle(0, 742, w, 22), StringAlignment.Center);
+
+            _contentH[3] = 776;
+        }
+
+        // ---------- навигация / тосты ----------
+
+        private void PaintScrollbar(Graphics g, int w, int h)
+        {
+            int view = h - NavH;
+            int max = _contentH[_tab] - view;
+            if (max <= 0) return;
+            int trackH = view - 16;
+            int barH = Math.Max(28, trackH * view / _contentH[_tab]);
+            int barY = 8 + (trackH - barH) * _scroll[_tab] / max;
+            using (SolidBrush b = new SolidBrush(U.A(C.Neon, 90)))
+                g.FillRectangle(b, w - 4, barY, 2, barH);
+        }
+
+        private void PaintNav(Graphics g, int w, int h)
+        {
+            int y = h - NavH;
+            using (SolidBrush b = new SolidBrush(U.A(C.BgTop, 245)))
+                g.FillRectangle(b, 0, y, w, NavH);
+            using (Pen p = new Pen(U.A(C.Neon, 40), 1f))
+                g.DrawLine(p, 0, y, w, y);
+
+            string[] labels = new string[] { "ВПН", "СЕРВЕРЫ", "WARP", "НАСТРОЙКИ" };
+            int n = labels.Length;
+            int cw = w / n;
+            for (int i = 0; i < n; i++)
+            {
+                Rectangle r = new Rectangle(i * cw, y, cw, NavH);
+                bool active = _tab == i;
+                bool hover = _hover == "tab:" + i;
+                Hot("tab:" + i, r);
+
+                if (active || hover)
+                {
+                    using (SolidBrush b = new SolidBrush(active ? U.A(C.Neon, 24) : U.A(C.Neon, 10)))
+                        g.FillRectangle(b, r);
+                }
+                if (active)
+                {
+                    using (SolidBrush b = new SolidBrush(C.Neon))
+                        g.FillRectangle(b, r.X + cw / 2 - 16, y, 32, 2);
+                }
+
+                Color c = active ? C.Neon : (hover ? U.A(C.Neon, 190) : Color.FromArgb(255, 138, 160, 176));
+                DrawNavIcon(g, i, r.X + cw / 2, y + 17, c);
+                Txt(g, labels[i], fNav, c, new Rectangle(r.X, y + 28, cw, 16), StringAlignment.Center);
+            }
+        }
+
+        private void DrawNavIcon(Graphics g, int kind, int cx, int cy, Color c)
+        {
+            using (Pen p = new Pen(c, 1.5f))
+            {
+                if (kind == 0)
+                {
+                    g.DrawArc(p, cx - 7, cy - 7, 14, 14, -55, 290);
+                    g.DrawLine(p, cx, cy - 10, cx, cy - 3);
+                }
+                else if (kind == 1)
+                {
+                    g.DrawRectangle(p, cx - 8, cy - 7, 16, 4);
+                    g.DrawRectangle(p, cx - 8, cy - 1, 16, 4);
+                    g.DrawRectangle(p, cx - 8, cy + 5, 16, 4);
+                }
+                else if (kind == 2)
+                {
+                    g.DrawLine(p, cx - 2, cy - 9, cx - 6, cy + 1);
+                    g.DrawLine(p, cx - 6, cy + 1, cx - 1, cy + 1);
+                    g.DrawLine(p, cx - 1, cy + 1, cx - 4, cy + 9);
+                    g.DrawLine(p, cx + 2, cy - 9, cx - 2, cy + 1);
+                }
+                else
+                {
+                    g.DrawEllipse(p, cx - 4, cy - 4, 8, 8);
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4;
+                        g.DrawLine(p, cx + (float)(Math.Cos(a) * 6), cy + (float)(Math.Sin(a) * 6),
+                            cx + (float)(Math.Cos(a) * 9), cy + (float)(Math.Sin(a) * 9));
+                    }
+                }
+            }
+        }
+
+        private void PaintToast(Graphics g, int w, int h)
+        {
+            if (_toast.Length == 0) return;
+            double age = (DateTime.Now - _toastTs).TotalSeconds;
+            if (age > 4.5) { _toast = ""; return; }
+            int alpha = age > 3.5 ? (int)(255 * (4.5 - age)) : 255;
+
+            SizeF sz = g.MeasureString(_toast, fMono);
+            int tw = (int)sz.Width + 28;
+            if (tw > w - 24) tw = w - 24;
+            int th = 30;
+            Rectangle r = new Rectangle((w - tw) / 2, 8, tw, th);
+            using (GraphicsPath p = U.Round(r, 8))
+            {
+                using (SolidBrush b = new SolidBrush(U.A(Color.FromArgb(6, 12, 18), alpha))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Neon, alpha / 2), 1f)) g.DrawPath(pen, p);
+            }
+            Txt(g, _toast, fMono, U.A(C.Text, alpha), r, StringAlignment.Center);
         }
     }
 }
