@@ -1,5 +1,5 @@
 using System;
-using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -32,23 +32,26 @@ namespace Cborchik
             if (string.IsNullOrEmpty(json)) throw new Exception("пустой ответ github");
 
             JavaScriptSerializer js = new JavaScriptSerializer();
-            Hashtable root = js.DeserializeObject(json) as Hashtable;
+            IDictionary<string, object> root = js.DeserializeObject(json) as IDictionary<string, object>;
             if (root == null) throw new Exception("не разобрал ответ github");
 
             UpdateInfo info = new UpdateInfo();
-            object tag = root["tag_name"];
-            if (tag != null) info.Tag = Convert.ToString(tag);
+            object tag;
+            if (root.TryGetValue("tag_name", out tag) && tag != null) info.Tag = Convert.ToString(tag);
 
-            object[] assets = root["assets"] as object[];
+            object assetsRaw;
+            object[] assets = root.TryGetValue("assets", out assetsRaw) ? assetsRaw as object[] : null;
             if (assets != null)
             {
                 for (int i = 0; i < assets.Length; i++)
                 {
-                    Hashtable a = assets[i] as Hashtable;
+                    IDictionary<string, object> a = assets[i] as IDictionary<string, object>;
                     if (a == null) continue;
-                    string name = Convert.ToString(a["name"]);
-                    string url = Convert.ToString(a["browser_download_url"]);
-                    if (name == null || url == null) continue;
+                    object nObj, uObj;
+                    if (!a.TryGetValue("name", out nObj) || !a.TryGetValue("browser_download_url", out uObj)) continue;
+                    string name = Convert.ToString(nObj);
+                    string url = Convert.ToString(uObj);
+                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
                     if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
                         info.AssetName = name;
