@@ -376,6 +376,7 @@ namespace Cborchik
 
         private void CloseApp()
         {
+            bool dirty = _state != St.Idle || _upName.Length > 0 || _pendingName.Length > 0;
             try
             {
                 // незавершённое подключение + живой туннель: снимаем оба и
@@ -385,7 +386,9 @@ namespace Cborchik
                 if (_upName.Length > 0) Tunnel.Stop(_upName);
             }
             catch (Exception) { }
-            try { Engine.ResetNetwork(); } catch (Exception) { }
+            // полный сброс — только если что-то было поднято: иначе обычный
+            // выход ждал PowerShell/NetOk несколько лишних секунд
+            try { if (dirty) Engine.ResetNetwork(); else Engine.FlushDns(); } catch (Exception) { }
             try { File.Delete(Path.Combine(Store.Root(), "alive.txt")); } catch (Exception) { }
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             Application.Exit();

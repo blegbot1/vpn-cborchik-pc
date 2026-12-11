@@ -337,18 +337,21 @@ namespace Cborchik
                 }
                 KillAdapters();
                 FlushDns();
-                // контроль: если интернета всё ещё нет — снимаем адаптеры и маршруты
-                // ещё раз (первый проход мог не успеть после остановки сервиса)
-                if (!NetOk(3000)) KillAdapters();
+                // контроль: если сервисы реально были и интернета всё ещё нет —
+                // снимаем адаптеры/маршруты ещё раз (первый проход мог не успеть)
+                if (tunnels.Length > 0 && !NetOk(3000)) KillAdapters();
                 Log.Write("сеть сброшена: туннелей снято " + tunnels.Length);
             }
         }
 
         private static void KillAdapters()
         {
-            PowerShell("Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.InterfaceDescription -like '*WireGuard*' -or $_.InterfaceDescription -like '*Amnezia*' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
-            PowerShell("Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') -and $_.ServerAddresses.Count -gt 0 } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }");
-            PowerShell("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+            // один процесс PowerShell на всю чистку: три отдельных запуска
+            // растягивали сброс сети (и выход из приложения) на ~15 секунд
+            PowerShell(
+                "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.InterfaceDescription -like '*WireGuard*' -or $_.InterfaceDescription -like '*Amnezia*' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
+                + "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') -and $_.ServerAddresses.Count -gt 0 } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; "
+                + "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
         }
 
     }
