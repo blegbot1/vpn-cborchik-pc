@@ -244,35 +244,56 @@ namespace Cborchik
             catch (Exception) { return -1; }
         }
 
-        /// <summary>реально ли проходит интернет (не только handshake). Проверяем
-        /// TCP-коннект к IP-литералам с жёстким лимитом: DNS в мёртвом туннеле
-        /// может висеть десятками секунд, из-за чего «проверка» превращалась в
-        /// бесконечное подключение, которое нельзя отменить.</summary>
+        /// <summary>реально ли проходит интернет (не только handshake). Три TCP-коннекта
+        /// к IP-литералам идут ПАРАЛЛЕЛЬНО с общим лимитом: раньше они шли по очереди,
+        /// и мёртвый туннель стоил 3×timeout на каждую проверку — из-за этого
+        /// перебор портов WARP занимал десятки секунд.</summary>
         public static bool NetOk(int timeoutMs)
         {
             int t = timeoutMs <= 0 ? 1500 : timeoutMs;
             if (t > 2500) t = 2500;
             string[] hosts = new string[] { "1.1.1.1", "8.8.8.8", "9.9.9.9" };
             int[] ports = new int[] { 443, 53, 443 };
-            for (int i = 0; i < hosts.Length; i++)
+            TcpClient[] clients = new TcpClient[hosts.Length];
+            IAsyncResult[] conns = new IAsyncResult[hosts.Length];
+            Stopwatch sw = Stopwatch.StartNew();
+            try
             {
-                IPAddress ip;
-                if (!IPAddress.TryParse(hosts[i], out ip)) continue;
-                try
+                for (int i = 0; i < hosts.Length; i++)
                 {
-                    using (TcpClient c = new TcpClient())
+                    IPAddress ip;
+                    if (!IPAddress.TryParse(hosts[i], out ip)) continue;
+                    try
                     {
-                        Stopwatch sw = Stopwatch.StartNew();
-                        IAsyncResult ar = c.BeginConnect(ip, ports[i], null, null);
-                        if (!ar.AsyncWaitHandle.WaitOne(t)) continue;
-                        c.EndConnect(ar);
-                        sw.Stop();
-                        return true;
+                        clients[i] = new TcpClient();
+                        conns[i] = clients[i].BeginConnect(ip, ports[i], null, null);
                     }
+                    catch (Exception) { conns[i] = null; }
                 }
-                catch (Exception) { }
+                while (sw.ElapsedMilliseconds < t)
+                {
+                    for (int i = 0; i < conns.Length; i++)
+                    {
+                        if (conns[i] == null || !conns[i].IsCompleted) continue;
+                        try
+                        {
+                            clients[i].EndConnect(conns[i]);
+                            return true;
+                        }
+                        catch (Exception) { conns[i] = null; }
+                    }
+                    System.Threading.Thread.Sleep(15);
+                }
+                return false;
             }
-            return false;
+            finally
+            {
+                for (int i = 0; i < clients.Length; i++)
+                {
+                    try { if (clients[i] != null) clients[i].Close(); } catch (Exception) { }
+                }
+                sw.Stop();
+            }
         }
 
         public static void FlushDns()

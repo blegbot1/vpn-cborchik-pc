@@ -8,10 +8,9 @@ namespace Cborchik
 {
     internal static class Tunnel
     {
-        // порядок = вероятность для WARP: 500/2408/4500 отвечают чаще всего,
-        // 53/8080 у Cloudflare почти всегда мёртвые — держим их последними,
-        // чтобы не тратить на них по 10 с в начале перебора
-        private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 443, 53, 8080 };
+        // порядок = вероятность для WARP: 500/2408/4500 отвечают чаще всего.
+        // 8080 для UDP-WARP бесполезен — выкинут, чтобы не тратить ~5 с на перебор.
+        private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 443, 53 };
 
         public static int[] Ports(string conf)
         {
@@ -89,13 +88,17 @@ namespace Cborchik
             UTF8Encoding utf8 = new UTF8Encoding(false);
 
             // если такой сервис остался от прошлой попытки — установка упадёт
-            // с "Tunnel already installed and running", поэтому снимаем заранее
-            string pre;
-            Engine.Uninstall(name, out pre);
-            for (int i = 0; i < 10; i++)
+            // с "Tunnel already installed and running", поэтому снимаем заранее.
+            // на чистой машине службы нет — не тратим ~1.5 с на пустой uninstall
+            if (Engine.ServiceExists(name))
             {
-                if (!Engine.ServiceExists(name)) break;
-                Thread.Sleep(300);
+                string pre;
+                Engine.Uninstall(name, out pre);
+                for (int i = 0; i < 10; i++)
+                {
+                    if (!Engine.ServiceExists(name)) break;
+                    Thread.Sleep(300);
+                }
             }
 
             if (IsCancelled(cancelled)) { error = "отменено"; return null; }
@@ -126,10 +129,10 @@ namespace Cborchik
 
                 bool ok = false;
                 bool userStop = false;
-                // Cloudflare отвечает handshake за доли секунды: 5 с с запасом.
+                // Cloudflare отвечает handshake за доли секунды: 4 с с запасом.
                 // раньше ждали 8 с на каждый мёртвый порт — семь портов давали
                 // до минуты «вечного подключения»
-                for (int i = 0; i < 5; i++)
+                for (int i = 0; i < 4; i++)
                 {
                     // ждём секунду, но проверяем отмену каждые 200 мс — иначе тап
                     // «отменить» не срабатывает до конца секунды, а на переборе

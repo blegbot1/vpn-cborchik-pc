@@ -157,6 +157,7 @@ namespace Cborchik
         private int _warpPage;
         private string _upName = "";
         private string _sel = "";
+        private string _lastConnName = "";
         private string _server = "auto";
         private string _ipText = "—";
 
@@ -830,8 +831,14 @@ namespace Cborchik
         private string ConnName()
         {
             string name = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
-            if (name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)) return "WARP";
-            return Servers.Label(_server);
+            string res = name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)
+                ? "WARP" : Servers.Label(_server);
+            if (res != _lastConnName)
+            {
+                _lastConnName = res;
+                Log.Write("ui: канал = " + res + " · профиль " + (name == null || name.Length == 0 ? "—" : name));
+            }
+            return res;
         }
 
         private void SelectServer(string code)
@@ -872,13 +879,15 @@ namespace Cborchik
                     }
                     else if (tun != null)
                     {
-                        // handshake есть — проверяем реальный трафик, но короткими
-                        // порциями, чтобы тап «отменить» не ждал все 9 секунд
+                        // Traffic Tunnel.Start уже проверил; здесь один быстрый
+                        // повтор на случай флапа. 5×800 мс давали до +12 с к
+                        // подключению, хотя туннель уже был проверен.
                         bool net = false;
-                        for (int k = 0; k < 5; k++)
+                        for (int k = 0; k < 2; k++)
                         {
                             if (_cancel) break;
-                            if (Engine.NetOk(800)) { net = true; break; }
+                            if (Engine.NetOk(700)) { net = true; break; }
+                            if (k == 0) Thread.Sleep(300);
                         }
                         cancelled = _cancel;
                         if (cancelled)
