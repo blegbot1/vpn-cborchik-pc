@@ -154,6 +154,7 @@ namespace Cborchik
 
         private St _state = St.Idle;
         private int _tab;
+        private int _warpPage;
         private string _upName = "";
         private string _sel = "";
         private string _server = "auto";
@@ -168,6 +169,16 @@ namespace Cborchik
         private int _pingBusy;
         private int _tick;
         private int _frame;
+
+        /// <summary>флаг отмены текущего подключения (тап по кнопке в состоянии Busy)</summary>
+        private volatile bool _cancel;
+        /// <summary>имя сервиса, который поднимает текущая попытка (для отмены)</summary>
+        private string _pendingName = "";
+        /// <summary>когда началось подключение — сторож против зависшего Busy</summary>
+        private DateTime _busySince = DateTime.MinValue;
+        /// <summary>сторож интернета: занят ли фоновый NetOk-замер и счётчик провалов</summary>
+        private int _netBusy;
+        private int _netFails;
 
         private readonly List<Hit> _hits = new List<Hit>();
         private string _hover = "";
@@ -284,7 +295,7 @@ namespace Cborchik
                     Log.Write("живой туннель без интернета, снимаю " + live);
                     Tunnel.Stop(live);
                     Engine.ResetNetwork();
-                    BeginInvoke((MethodInvoker)delegate
+                    Ui(delegate
                     {
                         if (_upName != live) return;
                         _upName = "";
@@ -299,7 +310,10 @@ namespace Cborchik
             }
             else
             {
-                Engine.ResetNetwork();
+                // сброс сети не должен вешать старт окна (powershell/ipconfig)
+                Thread rt = new Thread(delegate() { Engine.ResetNetwork(); });
+                rt.IsBackground = true;
+                rt.Start();
             }
             AutoUpdate(false);
             RefreshSelCache();
@@ -362,11 +376,33 @@ namespace Cborchik
 
         private void CloseApp()
         {
-            try { if (_state == St.Up && _upName.Length > 0) Tunnel.Stop(_upName); } catch (Exception) { }
-            try { Engine.FlushDns(); } catch (Exception) { }
+            try
+            {
+                // незавершённое подключение + живой туннель: снимаем оба и
+                // возвращаем сеть, иначе после выхода останемся без интернета
+                _cancel = true;
+                if (_state == St.Busy && _pendingName.Length > 0) Tunnel.Stop(_pendingName);
+                if (_upName.Length > 0) Tunnel.Stop(_upName);
+            }
+            catch (Exception) { }
+            try { Engine.ResetNetwork(); } catch (Exception) { }
             try { File.Delete(Path.Combine(Store.Root(), "alive.txt")); } catch (Exception) { }
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             Application.Exit();
+        }
+
+        /// <summary>Маршалит код в UI-поток. Фоновые потоки (NetOk, обновление, пинг)
+        /// могут сработать уже после закрытия окна — тогда BeginInvoke кинул бы
+        /// исключение на чужом потоке и уронил процесс. Здесь молча выходим.</summary>
+        private void Ui(MethodInvoker m)
+        {
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(m);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
         // ---------- ввод ----------
@@ -384,6 +420,11 @@ namespace Cborchik
             if (id.StartsWith("mode:"))
             {
                 SelectServer(id.Substring(5));
+                return;
+            }
+            if (id.StartsWith("wp"))
+            {
+                WarpParam(id);
                 return;
             }
             if (id.StartsWith("srv:"))
@@ -432,6 +473,7 @@ namespace Cborchik
                 case "params": ShowParams(); break;
                 case "autoupdate": Store.Set("autoupdate", Store.Get("autoupdate", "1") == "1" ? "0" : "1"); break;
                 case "mask": Store.Set("warp_mask", Store.Get("warp_mask", "1") == "1" ? "0" : "1"); break;
+                case "netwatch": Store.Set("netwatch", Store.Get("netwatch", "1") == "1" ? "0" : "1"); break;
             }
         }
 
@@ -503,6 +545,29 @@ namespace Cborchik
             Heartbeat();
             if (_tab == 3 && _tick % 2 == 0) RefreshLog();
 
+            // сторож зависшего подключения: если Busy висит дольше 2 минут
+            // (зависший install/uninstall), принудительно отменяем и чистим сеть
+            if (_state == St.Busy && _busySince != DateTime.MinValue
+                    && (DateTime.Now - _busySince).TotalSeconds > 120)
+            {
+                Log.Write("сторож: подключение висит >120с, отменяю");
+                _cancel = true;
+                string stuck = _pendingName;
+                _state = St.Idle;
+                _upName = "";
+                _pendingName = "";
+                _busySince = DateTime.MinValue;
+                _down = 0;
+                _up = 0;
+                Toast("подключение зависло — отменил, сеть вернул");
+                _canvas.Invalidate();
+                ThreadPool.QueueUserWorkItem(delegate(object o)
+                {
+                    try { if (!string.IsNullOrEmpty(stuck)) Tunnel.Stop(stuck); }
+                    finally { Engine.ResetNetwork(); }
+                });
+            }
+
             if (_state == St.Up)
             {
                 NetStats st = Engine.ReadStats(_upName);
@@ -543,6 +608,7 @@ namespace Cborchik
                     if (r != "running")
                     {
                         Log.Write("сторож: туннель " + _upName + " состояние " + r);
+                        string dead = _upName;
                         _state = St.Idle;
                         _upName = "";
                         _down = 0;
@@ -550,8 +616,46 @@ namespace Cborchik
                         _ping = -1;
                         _peerText = "—";
                         Toast("туннель отвалился, сеть сброшена");
-                        Engine.ResetNetwork();
+                        _canvas.Invalidate();
+                        // сброс сети — в фоне, чтобы не морозить UI на PowerShell
+                        ThreadPool.QueueUserWorkItem(delegate(object o)
+                        {
+                            Engine.ResetNetwork();
+                        });
                     }
+                }
+                // сторож интернета: раз в ~15 с короткий HTTP-запрос. Два провала
+                // подряд у живого туннеля = трафик не идёт — снимаем и возвращаем сеть
+                if (Store.Get("netwatch", "1") == "1" && _tick % 15 == 0
+                        && Interlocked.CompareExchange(ref _netBusy, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate(object o)
+                    {
+                        bool ok;
+                        try { ok = Engine.NetOk(6000); }
+                        finally { Interlocked.Exchange(ref _netBusy, 0); }
+                        if (ok) { Interlocked.Exchange(ref _netFails, 0); return; }
+                        if (Interlocked.Increment(ref _netFails) < 2) return;
+                        Interlocked.Exchange(ref _netFails, 0);
+                        Ui(delegate
+                        {
+                            if (_state != St.Up) return;
+                            string tn = _upName;
+                            _state = St.Idle;
+                            _upName = "";
+                            _down = 0;
+                            _up = 0;
+                            _ping = -1;
+                            _peerText = "—";
+                            _canvas.Invalidate();
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                Tunnel.Stop(tn);
+                                Engine.ResetNetwork();
+                                Ui(delegate { Toast("нет интернета — туннель снят, сеть вернул"); });
+                            });
+                        });
+                    });
                 }
             }
         }
@@ -671,7 +775,33 @@ namespace Cborchik
 
         private void Toggle()
         {
-            if (_state == St.Busy) return;
+            // тап во время подключения = отмена: раньше Busy просто игнорировал
+            // нажатие, и «Подключение…» висело, пока Tunnel.Start не дойдёт до
+            // конца (десятки секунд на перебор портов) — выглядело как вечное.
+            if (_state == St.Busy) {
+                _cancel = true;
+                // снимаем именно тот сервис, который поднимает текущая попытка:
+                // _upName ещё пуст, пока коннект не завершился
+                string tun = _pendingName;
+                _state = St.Idle;
+                _upName = "";
+                _pendingName = "";
+                _busySince = DateTime.MinValue;
+                _down = 0;
+                _up = 0;
+                _canvas.Invalidate();
+                Toast("отмена подключения...");
+                // stop + сброс сети в фоне: на UI-потоке это замораживало окно
+                // на десятки секунд (sc/ipconfig/powershell), и отмена «не работала»
+                Thread ct = new Thread(delegate()
+                {
+                    try { if (!string.IsNullOrEmpty(tun)) Tunnel.Stop(tun); }
+                    finally { Engine.ResetNetwork(); }
+                });
+                ct.IsBackground = true;
+                ct.Start();
+                return;
+            }
             if (_state == St.Up) { StopAsync(); return; }
             StartSelected();
         }
@@ -681,6 +811,10 @@ namespace Cborchik
             string path = SelPath();
             if (path == null) { Toast("нет конфигов: импортируй или создай warp"); return; }
             if (!Engine.Present()) { Toast("движок не найден: " + Engine.Dir()); return; }
+            _cancel = false;
+            _netFails = 0;
+            _pendingName = Tunnel.Name(path);
+            _busySince = DateTime.Now;
             _state = St.Busy;
             _canvas.Invalidate();
             StartThread(path);
@@ -703,23 +837,73 @@ namespace Cborchik
         {
             Thread t = new Thread(delegate()
             {
-                string err;
-                string tun = Tunnel.Start(path, out err);
-                if (tun != null && !Engine.NetOk(9000))
+                string err = "";
+                string tun = null;
+                bool reset = false;
+                bool cancelled = false;
+                try
                 {
-                    // handshake есть, но трафик не идёт: не оставляем человека без интернета
-                    Log.Write("через туннель нет интернета, откатываю " + tun);
-                    Tunnel.Stop(tun);
-                    Engine.ResetNetwork();
-                    tun = null;
-                    err = "трафик не проходит — откатил, интернет вернул";
+                    tun = Tunnel.Start(path, delegate() { return _cancel; }, out err);
+                    cancelled = _cancel;
+                    if (cancelled)
+                    {
+                        // пользователь отменил подключение: снимаем что успело подняться
+                        // (сброс сети делает и Toggle, и хвост Tunnel.Start)
+                        if (tun != null) Tunnel.Stop(tun);
+                        tun = null;
+                        err = "отменено";
+                    }
+                    else if (tun != null)
+                    {
+                        // handshake есть — проверяем реальный трафик, но короткими
+                        // порциями, чтобы тап «отменить» не ждал все 9 секунд
+                        bool net = false;
+                        for (int k = 0; k < 5; k++)
+                        {
+                            if (_cancel) break;
+                            if (Engine.NetOk(800)) { net = true; break; }
+                        }
+                        cancelled = _cancel;
+                        if (cancelled)
+                        {
+                            Tunnel.Stop(tun);
+                            tun = null;
+                            err = "отменено";
+                        }
+                        else if (!net)
+                        {
+                            // handshake есть, но трафик не идёт: не оставляем без интернета
+                            Log.Write("через туннель нет интернета, откатываю " + tun);
+                            Tunnel.Stop(tun);
+                            tun = null;
+                            err = "трафик не проходит — откатил, интернет вернул";
+                            reset = true;
+                        }
+                    }
                 }
-                BeginInvoke((MethodInvoker)delegate
+                catch (Exception ex)
                 {
+                    // любое исключение не должно оставлять Busy навсегда и мёртвый
+                    // туннель с маршрутом по умолчанию
+                    Log.Write("сбой подключения: " + ex.Message);
+                    if (tun != null) { try { Tunnel.Stop(tun); } catch (Exception) { } }
+                    tun = null;
+                    err = "сбой: " + ex.Message;
+                    reset = true;
+                }
+                // отмену уже сбрасывают Toggle и Tunnel.Start; здесь только сеть
+                if (reset && !cancelled) Engine.ResetNetwork();
+                _cancel = false;
+                Ui(delegate
+                {
+                    _busySince = DateTime.MinValue;
+                    _pendingName = "";
                     if (tun == null)
                     {
                         _state = St.Idle;
+                        _upName = "";
                         Toast("не подключилось: " + err);
+                        _canvas.Invalidate();
                         return;
                     }
                     _upName = tun;
@@ -746,15 +930,22 @@ namespace Cborchik
 
         private void StopAsync()
         {
-            if (_state == St.Busy) return;
+            
             _state = St.Busy;
+            _busySince = DateTime.MinValue;
+            _pendingName = "";
             _canvas.Invalidate();
             string tun = _upName;
             Thread t = new Thread(delegate()
             {
-                Tunnel.Stop(tun);
-                Engine.FlushDns();
-                BeginInvoke((MethodInvoker)delegate
+                try { Tunnel.Stop(tun); }
+                finally
+                {
+                    // после снятия туннеля гарантированно возвращаем маршруты и dns,
+                    // иначе «отключился — а интернета нет» до перезагрузки
+                    Engine.ResetNetwork();
+                }
+                Ui(delegate
                 {
                     _upName = "";
                     _state = St.Idle;
@@ -775,7 +966,7 @@ namespace Cborchik
             Thread t = new Thread(delegate()
             {
                 Engine.ResetNetwork();
-                BeginInvoke((MethodInvoker)delegate
+                Ui(delegate
                 {
                     if (_state != St.Up) { _state = St.Idle; _upName = ""; }
                     Toast("сеть сброшена");
@@ -841,7 +1032,7 @@ namespace Cborchik
                     WarpAccount a = Warp.Register();
                     string conf = Warp.BuildConf(a);
                     string path = Store.AddFromText("warp-" + DateTime.Now.ToString("HHmmss"), conf);
-                    BeginInvoke((MethodInvoker)delegate
+                    Ui(delegate
                     {
                         RefreshConfs();
                         _sel = Path.GetFileNameWithoutExtension(path);
@@ -852,7 +1043,7 @@ namespace Cborchik
                 }
                 catch (Exception ex)
                 {
-                    BeginInvoke((MethodInvoker)delegate { Toast("warp: " + ex.Message); });
+                    Ui(delegate { Toast("warp: " + ex.Message); });
                 }
             });
             t.IsBackground = true;
@@ -906,18 +1097,134 @@ namespace Cborchik
 
         private void ShowParams()
         {
-            string path = SelPath();
-            if (path == null) { Toast("нет конфигов"); return; }
-            int mtu, port;
-            string dns;
-            Params(path, out mtu, out port, out dns);
-            MessageBox.Show(this,
-                "профиль: " + Path.GetFileNameWithoutExtension(path) + "\n" +
-                "MTU: " + mtu + "\n" +
-                "порт: " + port + "\n" +
-                "DNS: " + dns + "\n" +
-                "маскировка DPI: " + (Store.Get("warp_mask", "1") == "1" ? "вкл" : "выкл"),
-                "vpn-cborchik // параметры", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _warpPage = 1;
+            _canvas.Invalidate();
+        }
+
+        private void WarpParam(string id)
+        {
+            WarpOpts o = Warp.Opts();
+            switch (id)
+            {
+                case "wpback":
+                    _warpPage = 0;
+                    break;
+                case "wpmtu-":
+                    Store.Set("warp_mtu", Math.Max(576, o.Mtu - 40).ToString());
+                    break;
+                case "wpmtu+":
+                    Store.Set("warp_mtu", Math.Min(1500, o.Mtu + 40).ToString());
+                    break;
+                case "wpport":
+                {
+                    int[] all = new int[] { 500, 443, 2408, 4500, 1701, 53, 0 };
+                    int at = Array.IndexOf(all, o.Port);
+                    int next = all[(at + 1) % all.Length];
+                    Store.Set("warp_port", next.ToString());
+                    break;
+                }
+                case "wpka-":
+                    Store.Set("warp_ka", Math.Max(0, o.Keepalive - 5).ToString());
+                    break;
+                case "wpka+":
+                    Store.Set("warp_ka", Math.Min(300, o.Keepalive + 5).ToString());
+                    break;
+                case "wpjc-":
+                    Store.Set("warp_jc", Math.Max(1, o.Jc - 1).ToString());
+                    break;
+                case "wpjc+":
+                    Store.Set("warp_jc", Math.Min(64, o.Jc + 1).ToString());
+                    break;
+                case "wpjmin-":
+                    Store.Set("warp_jmin", Math.Max(1, o.Jmin - 10).ToString());
+                    break;
+                case "wpjmin+":
+                    Store.Set("warp_jmin", Math.Min(o.Jmax - 10, o.Jmin + 10).ToString());
+                    break;
+                case "wpjmax-":
+                    Store.Set("warp_jmax", Math.Max(o.Jmin + 10, o.Jmax - 50).ToString());
+                    break;
+                case "wpjmax+":
+                    Store.Set("warp_jmax", Math.Min(1500, o.Jmax + 50).ToString());
+                    break;
+                case "wpdns":
+                {
+                    string[] pool = new string[]
+                    {
+                        "1.1.1.1, 1.0.0.1",
+                        "9.9.9.9, 149.112.112.112",
+                        "8.8.8.8, 8.8.4.4",
+                        "94.140.14.14, 94.140.15.15",
+                        "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111"
+                    };
+                    int at = Array.IndexOf(pool, o.Dns);
+                    Store.Set("warp_dns", pool[(at + 1) % pool.Length]);
+                    break;
+                }
+                case "wpmask":
+                    Store.Set("warp_mask", o.Mask ? "0" : "1");
+                    break;
+                case "wpfresh":
+                    Store.Set("warp_fresh", o.Fresh ? "0" : "1");
+                    break;
+                case "wprport":
+                    Store.Set("warp_rport", o.RandomPort ? "0" : "1");
+                    break;
+                case "wprdns":
+                    Store.Set("warp_rdns", o.RandomDns ? "0" : "1");
+                    break;
+                case "wpmtuauto":
+                    Store.Set("warp_mtuauto", o.MtuAuto ? "0" : "1");
+                    break;
+                case "wpfq":
+                    Store.Set("warp_fq", o.FakeQuic ? "0" : "1");
+                    break;
+                case "wpft":
+                    Store.Set("warp_ft", o.FakeTls ? "0" : "1");
+                    break;
+                case "wpfd":
+                    Store.Set("warp_fd", o.FakeDns ? "0" : "1");
+                    break;
+                case "wpfike":
+                    Store.Set("warp_fike", o.FakeIke ? "0" : "1");
+                    break;
+                case "wpfstun":
+                    Store.Set("warp_fstun", o.FakeStun ? "0" : "1");
+                    break;
+                case "wpfdtls":
+                    Store.Set("warp_fdtls", o.FakeDtls ? "0" : "1");
+                    break;
+                case "wpfntp":
+                    Store.Set("warp_fntp", o.FakeNtp ? "0" : "1");
+                    break;
+                case "wpdcy-":
+                    Store.Set("warp_decoys", Math.Max(2, o.Decoys - 1).ToString());
+                    break;
+                case "wpdcy+":
+                    Store.Set("warp_decoys", Math.Min(5, o.Decoys + 1).ToString());
+                    break;
+                case "wpjit-":
+                    Store.Set("warp_jitter", Math.Max(0, o.Jitter - 5).ToString());
+                    break;
+                case "wpjit+":
+                    Store.Set("warp_jitter", Math.Min(100, o.Jitter + 5).ToString());
+                    break;
+                case "wprhost":
+                    Store.Set("warp_rhost", o.RotateHost ? "0" : "1");
+                    break;
+                case "wpaggr":
+                    Store.Set("warp_aggr", o.Aggressive ? "0" : "1");
+                    break;
+                case "wpshuf":
+                    Store.Set("warp_shuf", o.ShuffleDecoys ? "0" : "1");
+                    break;
+                case "wpsni":
+                    Store.Set("warp_sni", o.RandomSni ? "0" : "1");
+                    break;
+                default:
+                    return;
+            }
+            _canvas.Invalidate();
         }
 
         private static void Params(string path, out int mtu, out int port, out string dns)
@@ -1003,7 +1310,7 @@ namespace Cborchik
                 finally
                 {
                     Interlocked.Exchange(ref _pingAllBusy, 0);
-                    BeginInvoke((MethodInvoker)delegate { Toast("пинг готов"); });
+                    Ui(delegate { Toast("пинг готов"); });
                 }
             });
             t.IsBackground = true;
@@ -1064,7 +1371,7 @@ namespace Cborchik
                     res = ip.Length > 0 ? ip + (warp ? " · warp" : "") : "нет ответа";
                 }
                 catch (Exception ex) { res = "ошибка: " + ex.Message; }
-                BeginInvoke((MethodInvoker)delegate { _ipText = res; });
+                Ui(delegate { _ipText = res; });
             });
             t.IsBackground = true;
             t.Start();
@@ -1081,7 +1388,7 @@ namespace Cborchik
                     bool newer = Updater.IsNewer(info.Tag, Program.Version());
                     if (!newer)
                     {
-                        if (manual) BeginInvoke((MethodInvoker)delegate { Toast("последняя версия " + info.Tag); });
+                        if (manual) Ui(delegate { Toast("последняя версия " + info.Tag); });
                         Log.Write("обновление: актуально, последняя " + info.Tag);
                         return;
                     }
@@ -1110,7 +1417,7 @@ namespace Cborchik
                 catch (Exception ex)
                 {
                     Log.Write("обновление: " + ex.Message);
-                    if (manual) BeginInvoke((MethodInvoker)delegate { Toast("обновление: " + ex.Message); });
+                    if (manual) Ui(delegate { Toast("обновление: " + ex.Message); });
                 }
             });
             t.IsBackground = true;
@@ -1728,6 +2035,11 @@ namespace Cborchik
 
         private void PaintWarp(Graphics g, int w, int h)
         {
+            if (_warpPage == 1)
+            {
+                PaintWarpParams(g, w, h);
+                return;
+            }
             SectionTitle(g, "WARP // AMNEZIAWG", 20, 16);
             Txt(g, "сгенерируй новый бесплатный WARP-ключ Cloudflare", fSub, C.Faint, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
             Txt(g, "и подключайся в один тап", fSub, C.Faint, new Rectangle(20, 58, w - 40, 14), StringAlignment.Near);
@@ -1814,6 +2126,89 @@ namespace Cborchik
             Button(g, "folder", "ПАПКА", new Rectangle(256, by, w - 272, 34), false);
 
             _contentH[2] = by + 34 + 16;
+        }
+
+        private void PaintWarpParams(Graphics g, int w, int h)
+        {
+            SectionTitle(g, "WARP // ПАРАМЕТРЫ", 20, 16);
+            Button(g, "wpback", "‹ НАЗАД", new Rectangle(w - 104, 12, 88, 28), false);
+            Txt(g, "маскировка = AmneziaWG-обманки: свежие байты на каждый коннект", fSub, C.Faint,
+                new Rectangle(20, 46, w - 40, 14), StringAlignment.Near);
+            Txt(g, "свежие обманки ломают фингерпринт — по нему и банят", fSub, C.Faint,
+                new Rectangle(20, 60, w - 40, 14), StringAlignment.Near);
+
+            WarpOpts o = Warp.Opts();
+            int y = 84;
+            y = PRow(g, w, y, "MTU" + (o.MtuAuto ? " · авто" : ""), o.Mtu.ToString(), "wpmtu-", "wpmtu+");
+            y = PRow(g, w, y, "ПОРТ", o.Port == 0 ? "авто" : o.Port.ToString(), null, "wpport");
+            y = PRow(g, w, y, "KEEPALIVE", o.Keepalive.ToString(), "wpka-", "wpka+");
+            y = PRow(g, w, y, "JC · мусорных пакетов", o.Jc.ToString(), "wpjc-", "wpjc+");
+            y = PRow(g, w, y, "JMIN · байт", o.Jmin.ToString(), "wpjmin-", "wpjmin+");
+            y = PRow(g, w, y, "JMAX · байт", o.Jmax.ToString(), "wpjmax-", "wpjmax+");
+            y = PRow(g, w, y, "JITTER · разброс J, %", o.Jitter.ToString(), "wpjit-", "wpjit+");
+            y = PRow(g, w, y, "ОБМАНОК I · штук", o.Decoys.ToString(), "wpdcy-", "wpdcy+");
+            y = PRow(g, w, y, "DNS", o.Dns.Replace(" ", ""), null, "wpdns");
+
+            y += 8;
+            y = PToggle(g, w, y, "wpmask", "DPI-МАСКИРОВКА (AMNEZIAWG)", o.Mask);
+            y = PToggle(g, w, y, "wpfresh", "СВЕЖИЕ ОБМАНКИ НА КАЖДЫЙ КОННЕКТ", o.Fresh);
+            y = PToggle(g, w, y, "wpfq", "ОБМАНКА ПОД QUIC (I1)", o.FakeQuic);
+            y = PToggle(g, w, y, "wpft", "ОБМАНКА ПОД TLS (ClientHello)", o.FakeTls);
+            y = PToggle(g, w, y, "wpsni", "TLS-ОБМАНКА С ЖИВЫМ SNI (правдоподобнее)", o.RandomSni);
+            y = PToggle(g, w, y, "wpshuf", "МЕШАТЬ ПОРЯДОК ОБМАНОК МЕЖДУ КОННЕКТАМИ", o.ShuffleDecoys);
+            y = PToggle(g, w, y, "wpfike", "ОБМАНКА ПОД IKE / IPSEC (порт 500)", o.FakeIke);
+            y = PToggle(g, w, y, "wpfstun", "ОБМАНКА ПОД STUN (звонки / WebRTC)", o.FakeStun);
+            y = PToggle(g, w, y, "wpfdtls", "ОБМАНКА ПОД DTLS (медиа)", o.FakeDtls);
+            y = PToggle(g, w, y, "wpfd", "ОБМАНКА ПОД DNS-ЗАПРОС", o.FakeDns);
+            y = PToggle(g, w, y, "wpfntp", "ОБМАНКА ПОД NTP (порт 123)", o.FakeNtp);
+            y = PToggle(g, w, y, "wpaggr", "АГРЕССИВНО (больше мусора)", o.Aggressive);
+            y = PToggle(g, w, y, "wpmtuauto", "MTU АВТО (1280/1360/1420)", o.MtuAuto);
+            y = PToggle(g, w, y, "wprport", "СЛУЧАЙНЫЙ ПОРЯДОК ПОРТОВ", o.RandomPort);
+            y = PToggle(g, w, y, "wprdns", "СЛУЧАЙНЫЙ DNS ИЗ ПУЛА", o.RandomDns);
+            y = PToggle(g, w, y, "wprhost", "РОТАЦИЯ ANYCAST-IP ПРИ БАНЕ", o.RotateHost);
+
+            _contentH[2] = y + 16;
+        }
+
+        private int PRow(Graphics g, int w, int y, string label, string val, string minusId, string plusId)
+        {
+            Rectangle r = new Rectangle(16, y, w - 32, 38);
+            Box(g, r, false, 10);
+            Txt(g, label, fMicro, C.Faint, new Rectangle(r.X + 12, r.Y + 2, 200, 16), StringAlignment.Near);
+            Txt(g, val, fNode, C.Bright, new Rectangle(r.X + 12, r.Y + 18, 220, 16), StringAlignment.Near);
+
+            if (minusId != null)
+            {
+                Rectangle m = new Rectangle(r.Right - 78, r.Y + 7, 30, 24);
+                Rectangle p = new Rectangle(r.Right - 42, r.Y + 7, 30, 24);
+                SmallBtn(g, m, "−", minusId);
+                SmallBtn(g, p, "+", plusId);
+            }
+            else if (plusId != null)
+            {
+                Rectangle c = new Rectangle(r.Right - 78, r.Y + 7, 66, 24);
+                SmallBtn(g, c, "›", plusId);
+            }
+            return y + 42;
+        }
+
+        private int PToggle(Graphics g, int w, int y, string id, string label, bool on)
+        {
+            Rectangle r = new Rectangle(16, y, w - 32, 36);
+            ToggleRow(g, id, label, on, r);
+            return y + 40;
+        }
+
+        private void SmallBtn(Graphics g, Rectangle r, string text, string id)
+        {
+            Hot(id, r);
+            bool hov = _hover == id;
+            using (GraphicsPath p = U.Round(r, 8))
+            {
+                using (SolidBrush b = new SolidBrush(hov ? U.A(C.Neon, 30) : U.A(C.Card, 220))) g.FillPath(b, p);
+                using (Pen pen = new Pen(hov ? C.Neon : U.A(C.Edge, 170), 1f)) g.DrawPath(pen, p);
+            }
+            Txt(g, text, fNode, hov ? C.Bright : C.Text, r, StringAlignment.Center);
         }
 
         private string[] WarpNames()
@@ -1910,12 +2305,14 @@ namespace Cborchik
             Txt(g, "репозиторий: " + Updater.Repo, fMicro, C.Faint, new Rectangle(20, y2 + 16, w - 40, 14), StringAlignment.Near);
             Txt(g, "лог: " + Log.FilePath(), fMicro, C.Faint, new Rectangle(20, y2 + 32, w - 40, 14), StringAlignment.Near);
 
-            Button(g, "reset", "СБРОСИТЬ СЕТЬ", new Rectangle(16, 694, w - 32, 36), false);
+            ToggleRow(g, "netwatch", "СТОРОЖ ИНТЕРНЕТА · АВТО-ОТКАТ", Store.Get("netwatch", "1") == "1", new Rectangle(16, 688, w - 32, 42));
+
+            Button(g, "reset", "СБРОСИТЬ СЕТЬ", new Rectangle(16, 742, w - 32, 36), false);
 
             Txt(g, "vpn-cborchik  //  автор: vpn-ot-cvetika", fFooter, U.A(C.Neon, 220),
-                new Rectangle(0, 742, w, 22), StringAlignment.Center);
+                new Rectangle(0, 792, w, 22), StringAlignment.Center);
 
-            _contentH[3] = 776;
+            _contentH[3] = 828;
         }
 
         // ---------- навигация / тосты ----------

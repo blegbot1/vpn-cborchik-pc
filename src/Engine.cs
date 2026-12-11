@@ -104,7 +104,26 @@ namespace Cborchik
 
         public static int Uninstall(string tunnel, out string output)
         {
-            return Exec(WgExe(), "/uninstalltunnelservice " + tunnel, 30000, out output);
+            int rc = Exec(WgExe(), "/uninstalltunnelservice " + tunnel, 10000, out output);
+            // если amneziawg.exe завис/таймаутнул, сервис и wintun-адаптер остаются
+            // с маршрутом 0.0.0.0/0 — это и есть «после неудачного коннекта нет сети».
+            // Добиваем сервис принудительно через sc.
+            if (ServiceExists(tunnel)) ForceRemoveService(tunnel);
+            return rc;
+        }
+
+        private static void ForceRemoveService(string tunnel)
+        {
+            string sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
+            string o;
+            Exec(sc, "stop \"" + Service(tunnel) + "\"", 8000, out o);
+            for (int i = 0; i < 15; i++)
+            {
+                string st = RunState(tunnel);
+                if (st == "stopped" || st == "none") break;
+                System.Threading.Thread.Sleep(200);
+            }
+            Exec(sc, "delete \"" + Service(tunnel) + "\"", 8000, out o);
         }
 
         public static bool ServiceExists(string tunnel)
@@ -225,27 +244,30 @@ namespace Cborchik
             catch (Exception) { return -1; }
         }
 
-        /// <summary>реально ли проходит интернет (не только handshake): короткий HTTP-запрос</summary>
+        /// <summary>реально ли проходит интернет (не только handshake). Проверяем
+        /// TCP-коннект к IP-литералам с жёстким лимитом: DNS в мёртвом туннеле
+        /// может висеть десятками секунд, из-за чего «проверка» превращалась в
+        /// бесконечное подключение, которое нельзя отменить.</summary>
         public static bool NetOk(int timeoutMs)
         {
-            string[] urls = new string[]
+            int t = timeoutMs <= 0 ? 1500 : timeoutMs;
+            if (t > 2500) t = 2500;
+            string[] hosts = new string[] { "1.1.1.1", "8.8.8.8", "9.9.9.9" };
+            int[] ports = new int[] { 443, 53, 443 };
+            for (int i = 0; i < hosts.Length; i++)
             {
-                "http://cp.cloudflare.com/generate_204",
-                "http://connectivitycheck.gstatic.com/generate_204"
-            };
-            for (int i = 0; i < urls.Length; i++)
-            {
+                IPAddress ip;
+                if (!IPAddress.TryParse(hosts[i], out ip)) continue;
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(urls[i]);
-                    req.Timeout = timeoutMs;
-                    req.ReadWriteTimeout = timeoutMs;
-                    req.Proxy = null;
-                    req.Method = "GET";
-                    req.UserAgent = "vpn-cborchik";
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (TcpClient c = new TcpClient())
                     {
-                        if ((int)resp.StatusCode < 500) return true;
+                        Stopwatch sw = Stopwatch.StartNew();
+                        IAsyncResult ar = c.BeginConnect(ip, ports[i], null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(t)) continue;
+                        c.EndConnect(ar);
+                        sw.Stop();
+                        return true;
                     }
                 }
                 catch (Exception) { }
@@ -299,19 +321,34 @@ namespace Cborchik
 
         // Аварийный сброс сети: снять все туннели, убить висяковые wintun-адаптеры,
         // вернуть dns и кеш. Вызывается при старте, при сбое подключения и по кнопке.
+        private static readonly object NetLock = new object();
+
         public static void ResetNetwork()
         {
-            string[] tunnels = ListTunnels();
-            for (int i = 0; i < tunnels.Length; i++)
+            // параллельные вызовы (отмена из UI + финализация в фоновом потоке)
+            // не должны гоняться друг с другом за адаптеры/маршруты
+            lock (NetLock)
             {
-                string o;
-                Uninstall(tunnels[i], out o);
+                string[] tunnels = ListTunnels();
+                for (int i = 0; i < tunnels.Length; i++)
+                {
+                    string o;
+                    Uninstall(tunnels[i], out o);
+                }
+                KillAdapters();
+                FlushDns();
+                // контроль: если интернета всё ещё нет — снимаем адаптеры и маршруты
+                // ещё раз (первый проход мог не успеть после остановки сервиса)
+                if (!NetOk(3000)) KillAdapters();
+                Log.Write("сеть сброшена: туннелей снято " + tunnels.Length);
             }
+        }
+
+        private static void KillAdapters()
+        {
             PowerShell("Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.InterfaceDescription -like '*WireGuard*' -or $_.InterfaceDescription -like '*Amnezia*' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
             PowerShell("Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') -and $_.ServerAddresses.Count -gt 0 } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }");
-            PowerShell("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
-            FlushDns();
-            Log.Write("сеть сброшена: туннелей снято " + tunnels.Length);
+            PowerShell("Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
         }
 
     }

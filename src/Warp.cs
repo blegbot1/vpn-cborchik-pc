@@ -21,10 +21,307 @@ namespace Cborchik
         public string License;
     }
 
+    internal sealed class WarpOpts
+    {
+        public int Mtu;
+        public int Port;
+        public int Keepalive;
+        public int Jc;
+        public int Jmin;
+        public int Jmax;
+        public string Dns;
+        public bool Mask;
+        public bool Fresh;
+        public bool RandomPort;
+        public bool RandomDns;
+        // расширенная маскировка: состав обманок, их число, разброс J, MTU-авто,
+        // ротация anycast-IP и «агрессивный» режим
+        public bool FakeQuic;
+        public bool FakeTls;
+        public bool FakeDns;
+        // дополнительные протоколы-обманки: IKE/IPsec (порт 500 — родной для WARP),
+        // STUN и DTLS (голос/видео WebRTC), NTP (UDP/123) — всё то, что провайдер
+        // пропускает как «обычный» трафик и режет в последнюю очередь
+        public bool FakeIke;
+        public bool FakeStun;
+        public bool FakeDtls;
+        public bool FakeNtp;
+        public int Decoys;
+        public int Jitter;
+        public bool MtuAuto;
+        public bool RotateHost;
+        public bool Aggressive;
+        // антибан: перемешивать порядок обманок между коннектами (первой всегда
+        // летит одна и та же — это и есть фингерпринт) и подставлять в TLS-обманку
+        // правдоподобный SNI, чтобы рукопожатие не выглядело «пустым»
+        public bool ShuffleDecoys;
+        public bool RandomSni;
+    }
+
+    internal static class WarpHosts
+    {
+        /// <summary>Anycast-IP Cloudflare WARP: конфиг может указывать любой из них.</summary>
+        public static readonly string[] Anycast = new string[]
+        {
+            "162.159.192.1", "162.159.192.2", "162.159.193.1", "162.159.195.1",
+            "188.114.96.1", "188.114.97.1", "188.114.98.1", "188.114.99.1"
+        };
+    }
+
     internal static class Warp
     {
         private static readonly BigInteger P = BigInteger.Pow(2, 255) - 19;
         private static readonly BigInteger A24 = 121665;
+
+        private static int Clamp(int v, int lo, int hi)
+        {
+            if (v < lo) return lo;
+            if (v > hi) return hi;
+            return v;
+        }
+
+        /// <summary>настройки всей WARP/AmneziaWG-маскировки — всё из settings.ini, всё в UI</summary>
+        public static WarpOpts Opts()
+        {
+            WarpOpts o = new WarpOpts();
+            o.Mtu = Clamp(Store.GetInt("warp_mtu", 1280), 576, 1500);
+            o.Port = Store.GetInt("warp_port", 500);
+            if (o.Port != 0) o.Port = Clamp(o.Port, 1, 65535);
+            o.Keepalive = Clamp(Store.GetInt("warp_ka", 25), 0, 3600);
+            o.Jc = Clamp(Store.GetInt("warp_jc", 6), 1, 64);
+            o.Jmin = Clamp(Store.GetInt("warp_jmin", 50), 1, 1200);
+            o.Jmax = Clamp(Store.GetInt("warp_jmax", 400), o.Jmin + 10, 1500);
+            o.Dns = Store.Get("warp_dns", "1.1.1.1, 1.0.0.1");
+            o.Mask = Store.Get("warp_mask", "1") == "1";
+            o.Fresh = Store.Get("warp_fresh", "1") == "1";
+            o.RandomPort = Store.Get("warp_rport", "1") == "1";
+            o.RandomDns = Store.Get("warp_rdns", "0") == "1";
+            o.FakeQuic = Store.Get("warp_fq", "1") == "1";
+            o.FakeTls = Store.Get("warp_ft", "1") == "1";
+            o.FakeDns = Store.Get("warp_fd", "1") == "1";
+            o.FakeIke = Store.Get("warp_fike", "1") == "1";
+            o.FakeStun = Store.Get("warp_fstun", "1") == "1";
+            o.FakeDtls = Store.Get("warp_fdtls", "0") == "1";
+            o.FakeNtp = Store.Get("warp_fntp", "0") == "1";
+            o.Decoys = Clamp(Store.GetInt("warp_decoys", 5), 2, 5);
+            o.Jitter = Clamp(Store.GetInt("warp_jitter", 20), 0, 100);
+            o.MtuAuto = Store.Get("warp_mtuauto", "0") == "1";
+            o.RotateHost = Store.Get("warp_rhost", "0") == "1";
+            o.Aggressive = Store.Get("warp_aggr", "0") == "1";
+            o.ShuffleDecoys = Store.Get("warp_shuf", "1") == "1";
+            o.RandomSni = Store.Get("warp_sni", "1") == "1";
+            return o;
+        }
+
+        /// <summary>равномерное случайное [min, maxExclusive) из CSPRNG</summary>
+        public static int RN(int min, int maxExclusive)
+        {
+            if (maxExclusive <= min) return min;
+            uint span = (uint)(maxExclusive - min);
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                byte[] b = new byte[4];
+                uint v;
+                do
+                {
+                    rng.GetBytes(b);
+                    v = BitConverter.ToUInt32(b, 0);
+                }
+                while (v >= uint.MaxValue - (uint.MaxValue % span));
+                return min + (int)(v % span);
+            }
+        }
+
+        private static string Hex(int bytes)
+        {
+            byte[] b = new byte[bytes];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
+            StringBuilder sb = new StringBuilder(bytes * 2);
+            for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        /// <summary>QUIC Initial-подобный пакет: DPI видит чужой протокол, сервер молча игнорирует</summary>
+        private static string QuicLikeInitial()
+        {
+            int payload = RN(400, 1100);
+            StringBuilder sb = new StringBuilder();
+            sb.Append((0xC0 | RN(0, 16)).ToString("x2"));
+            sb.Append("00000001");
+            sb.Append("08").Append(Hex(8));
+            sb.Append("00");
+            sb.Append("00");
+            sb.Append((0x4000 | (payload & 0x3FFF)).ToString("x4"));
+            sb.Append(Hex(payload));
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>правдоподобные SNI: TLS-обманка выглядит как рукопожатие к популярному
+        /// сайту, а не как «безымянный» мусор — такой трафик режут в последнюю очередь</summary>
+        private static readonly string[] SniPool = new string[]
+        {
+            "www.microsoft.com", "update.microsoft.com", "login.live.com",
+            "www.google.com", "fonts.gstatic.com", "www.bing.com",
+            "cdn.jsdelivr.net", "www.cloudflare.com", "cdn.cloudflare.net",
+            "www.apple.com", "ocsp.apple.com", "static.cloudflareinsights.com",
+            "www.amazon.com", "telemetry.mozilla.org", "cdnjs.cloudflare.com"
+        };
+
+        /// <summary>TLS ClientHello: валидный record-заголовок. Если sni — внутри
+        /// собирается настоящий ClientHello с расширением server_name и живым именем;
+        /// иначе — прежний «шумовой» вариант.</summary>
+        private static string TlsLikeHello(bool sni)
+        {
+            if (!sni)
+            {
+                int bodyNo = RN(180, 400);
+                int recNo = bodyNo + 4;
+                StringBuilder s0 = new StringBuilder();
+                s0.Append("160301");
+                s0.Append((recNo & 0xFFFF).ToString("x4"));
+                s0.Append("01");
+                s0.Append((bodyNo & 0xFFFFFF).ToString("x6"));
+                s0.Append(Hex(bodyNo));
+                return "<b 0x" + s0 + ">";
+            }
+
+            byte[] name = System.Text.Encoding.ASCII.GetBytes(SniPool[RN(0, SniPool.Length)]);
+            int nameLen = name.Length;
+            int listLen = 1 + 2 + nameLen;              // name_type + name_len + имя
+            int sniExtLen = 2 + listLen;                // server_name_list (с префиксом длины)
+            int extBlock = 4 + sniExtLen;               // extension: type(2) + len(2) + тело
+            // версия(2) + random(32) + sid_len(1) + ciphers(2+2) + comp(1+1) + ext_len(2) + exts
+            int hsLen = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extBlock;
+            int recLen = hsLen + 4;
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("160301");
+            sb.Append((recLen & 0xFFFF).ToString("x4"));
+            sb.Append("01");
+            sb.Append((hsLen & 0xFFFFFF).ToString("x6"));
+            sb.Append("0303");                                  // версия клиента
+            sb.Append(Hex(32));                                 // client random
+            sb.Append("00");                                    // session id: пусто
+            sb.Append("00021301");                              // cipher suites: TLS_AES_128_GCM_SHA256
+            sb.Append("0100");                                  // compression: null
+            sb.Append((extBlock & 0xFFFF).ToString("x4"));      // общая длина расширений
+            sb.Append("0000");                                  // расширение server_name
+            sb.Append((sniExtLen & 0xFFFF).ToString("x4"));
+            sb.Append((listLen & 0xFFFF).ToString("x4"));       // server_name_list
+            sb.Append("00");                                    // name_type: host_name
+            sb.Append((nameLen & 0xFFFF).ToString("x4"));
+            for (int i = 0; i < name.Length; i++) sb.Append(name[i].ToString("x2"));
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>DNS-запрос: заголовок + случайное имя</summary>
+        private static string DnsLikeQuery()
+        {
+            int n = RN(4, 14);
+            StringBuilder sb = new StringBuilder();
+            sb.Append(Hex(2));
+            sb.Append("0100");
+            sb.Append("0001000000000000");
+            sb.Append((n & 0x3F).ToString("x2"));
+            sb.Append(Hex(n));
+            sb.Append("0000010001");
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>IKEv2 SA_INIT (UDP/500) — родной протокол порта WARP:
+        /// DPI видит начало IPsec-сессии, а не «неизвестный UDP-мусор».</summary>
+        private static string IkeLikeInit()
+        {
+            int body = RN(120, 500);
+            StringBuilder sb = new StringBuilder();
+            sb.Append(Hex(8));                     // initiator SPI
+            sb.Append("0000000000000000");         // responder SPI (0)
+            sb.Append("21");                       // next payload: SA
+            sb.Append("20");                       // version: IKEv2
+            sb.Append("22");                       // exchange: IKE_SA_INIT
+            sb.Append("08");                       // flags
+            sb.Append("00000000");                 // message id
+            sb.Append((28 + body).ToString("x8")); // общая длина
+            sb.Append(Hex(body));
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>STUN Binding Request — трафик голосовых/видеозвонков (WebRTC)</summary>
+        private static string StunLikeBind()
+        {
+            int attrLen = 4 * RN(2, 14);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("0001");                     // binding request
+            sb.Append((attrLen & 0xFFFF).ToString("x4"));
+            sb.Append("2112a442");                 // magic cookie
+            sb.Append(Hex(12));                    // transaction id
+            sb.Append(Hex(attrLen));               // атрибуты-шум (кратно 4)
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>DTLS ClientHello — медиапоток WebRTC/SRTP</summary>
+        private static string DtlsLikeHello()
+        {
+            int body = RN(180, 480);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("16");                       // content type: handshake
+            sb.Append("fefd");                     // DTLS 1.2
+            sb.Append("0000");                     // epoch
+            sb.Append("000000000000");             // sequence number
+            sb.Append(((body + 12) & 0xFFFF).ToString("x4"));
+            sb.Append("01");                       // client_hello
+            sb.Append((body & 0xFFFFFF).ToString("x6"));
+            sb.Append("0000");                     // message_seq
+            sb.Append("000000");                   // fragment_offset
+            sb.Append((body & 0xFFFFFF).ToString("x6"));
+            sb.Append(Hex(body));
+            return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>NTP-запрос (UDP/123): 48 байт, первый 0x23 (VN=4, Mode=3 client),
+        /// нули + случайная метка времени — такой трафик режут в последнюю очередь</summary>
+        private static string NtpLikeQuery()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("23");                       // LI=0, VN=4, Mode=3
+            for (int i = 1; i < 40; i++) sb.Append("00");
+            sb.Append(Hex(8));                     // transmit timestamp
+            return "<b 0x" + sb + ">";
+        }
+
+        public static string ApplyMask(string conf)
+        {
+            WarpOpts o = Opts();
+            if (!o.Mask) return StripMask(conf);
+            return MaskConf(conf, o, o.Fresh);
+        }
+
+        /// <summary>снять AmneziaWG-ключи, оставив чистый WireGuard для DPI-мазохистов</summary>
+        public static string StripMask(string conf)
+        {
+            StringBuilder sb = new StringBuilder();
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (IsMaskKey(t)) continue;
+                sb.AppendLine(lines[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsMaskKey(string line)
+        {
+            int eq = line.IndexOf('=');
+            if (eq < 0) return false;
+            string k = line.Substring(0, eq).Trim().ToUpperInvariant();
+            if (k == "JC" || k == "JMIN" || k == "JMAX") return true;
+            if (k.Length != 2) return false;
+            char c = k[0];
+            char n = k[1];
+            if (n < '1' || n > '5') return false;
+            return c == 'S' || c == 'H' || c == 'I';
+        }
 
         private static BigInteger FromLe(byte[] b)
         {
@@ -188,6 +485,7 @@ namespace Cborchik
         {
             string tpl = Store.DefaultConfText();
             if (tpl == null) throw new Exception("нет встроенного шаблона конфига");
+            WarpOpts o = Opts();
 
             string addr = a.V4 + "/32";
             if (!string.IsNullOrEmpty(a.V6)) addr += ", " + a.V6 + "/128";
@@ -215,7 +513,33 @@ namespace Cborchik
                     sb.AppendLine(ln);
                 }
             }
-            return Obfuscate(sb.ToString());
+
+            string conf = sb.ToString();
+            int mtu = o.Mtu;
+            if (o.MtuAuto)
+            {
+                int[] pool = new int[] { 1280, 1360, 1420 };
+                mtu = pool[RN(0, pool.Length)];
+            }
+            conf = SetKey(conf, "MTU", mtu.ToString(CultureInfo.InvariantCulture));
+            conf = SetKey(conf, "DNS", PickDns(o));
+            conf = SetKey(conf, "PersistentKeepalive", o.Keepalive.ToString(CultureInfo.InvariantCulture));
+            if (o.Port > 0) conf = Port(conf, o.Port);
+            return ApplyMask(conf);
+        }
+
+        public static string PickDns(WarpOpts o)
+        {
+            if (!o.RandomDns) return o.Dns;
+            string[] pool = new string[]
+            {
+                "1.1.1.1, 1.0.0.1",
+                "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111",
+                "9.9.9.9, 149.112.112.112",
+                "8.8.8.8, 8.8.4.4",
+                "94.140.14.14, 94.140.15.15"
+            };
+            return pool[RN(0, pool.Length)];
         }
 
         private static Random Rng()
@@ -252,44 +576,168 @@ namespace Cborchik
             return sb.ToString();
         }
 
+        /// <summary>свежая маскировка на каждый коннект: фиксированные байты = готовый фингерпринт для DPI</summary>
         public static string Obfuscate(string conf)
         {
-            Random r = Rng();
-            int jmin = r.Next(40, 120);
-            int jmax = jmin + r.Next(200, 500);
-            int jc = r.Next(3, 12);
+            return ApplyMask(conf);
+        }
 
-            string s = conf;
-            s = SetKey(s, "Jc", jc.ToString(CultureInfo.InvariantCulture));
-            s = SetKey(s, "Jmin", jmin.ToString(CultureInfo.InvariantCulture));
-            s = SetKey(s, "Jmax", jmax.ToString(CultureInfo.InvariantCulture));
-            s = SetKey(s, "I3", "<r " + r.Next(4, 13) + ">");
-            s = SetKey(s, "I5", "<r " + r.Next(4, 17) + ">");
-            return s;
+        private static string MaskConf(string conf, WarpOpts o, bool fresh)
+        {
+            if (!fresh && HasMask(conf)) return conf;
+
+            int jc = Clamp(o.Jc + RN(-1, 3), 1, 64);
+            int jmin = Clamp(Spread(o.Jmin, o.Jitter, 1, 1200), 1, 1200);
+            int jmax = Clamp(Spread(o.Jmax, o.Jitter, jmin + 10, 1500), jmin + 10, 1500);
+            if (o.Aggressive) jc = Clamp(jc + RN(4, 12), 1, 64);
+
+            List<string> mask = new List<string>();
+            mask.Add("S1 = 0");
+            mask.Add("S2 = 0");
+            mask.Add("S3 = 0");
+            mask.Add("S4 = 0");
+            mask.Add("H1 = 1");
+            mask.Add("H2 = 2");
+            mask.Add("H3 = 3");
+            mask.Add("H4 = 4");
+            mask.Add("Jc = " + jc.ToString(CultureInfo.InvariantCulture));
+            mask.Add("Jmin = " + jmin.ToString(CultureInfo.InvariantCulture));
+            mask.Add("Jmax = " + jmax.ToString(CultureInfo.InvariantCulture));
+
+            // состав обманок: под чужой протокол + чистый шум; число задаёт пользователь.
+            // Ключи I1..In должны идти подряд — поэтому нумеруем по порядку.
+            // протокол-обманки идут первыми, чтобы попасть в окно I1..I5 (движок знает ровно пять слотов).
+            List<string> decoys = new List<string>();
+            if (o.FakeQuic) decoys.Add(QuicLikeInitial());
+            if (o.FakeTls) decoys.Add(TlsLikeHello(o.RandomSni));
+            if (o.FakeIke) decoys.Add(IkeLikeInit());
+            if (o.FakeStun) decoys.Add(StunLikeBind());
+            if (o.FakeDtls) decoys.Add(DtlsLikeHello());
+            if (o.FakeDns) decoys.Add(DnsLikeQuery());
+            if (o.FakeNtp) decoys.Add(NtpLikeQuery());
+            // антибан: порядок протоколов мешаем, иначе первой всегда летит одна и
+            // та же обманка — это и есть устойчивый фингерпринт для DPI
+            if (o.ShuffleDecoys)
+            {
+                for (int i = decoys.Count - 1; i > 0; i--)
+                {
+                    int j = RN(0, i + 1);
+                    string tmp = decoys[i];
+                    decoys[i] = decoys[j];
+                    decoys[j] = tmp;
+                }
+            }
+            decoys.Add("<b 0x" + Hex(RN(12, 32)) + ">");
+            decoys.Add("<r " + RN(6, 28).ToString(CultureInfo.InvariantCulture) + ">");
+            int max = decoys.Count < 5 ? decoys.Count : 5;   // AmneziaWG знает ровно I1..I5
+            int n = Clamp(o.Decoys, 2, max);
+            for (int i = 0; i < n; i++) mask.Add("I" + (i + 1) + " = " + decoys[i]);
+
+            StringBuilder sb = new StringBuilder(conf.Length + 4096);
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            bool injected = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i];
+                string t = ln.Trim();
+                if (IsMaskKey(t)) continue;
+                sb.AppendLine(ln);
+                if (!injected && t.StartsWith("[Interface]", StringComparison.OrdinalIgnoreCase))
+                {
+                    for (int k = 0; k < mask.Count; k++) sb.AppendLine(mask[k]);
+                    injected = true;
+                }
+            }
+            if (!injected)
+            {
+                sb.Insert(0, "[Interface]\n");
+                for (int k = 0; k < mask.Count; k++) sb.Insert("[Interface]\n".Length, mask[k] + "\n");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>base ± base*pct/100, зажатое в [lo, hi]</summary>
+        private static int Spread(int baseVal, int pct, int lo, int hi)
+        {
+            int span = baseVal * pct / 100;
+            int v = span <= 0 ? baseVal : baseVal - span + RN(0, span * 2 + 1);
+            return Clamp(v, lo, hi);
+        }
+
+        private static bool HasMask(string conf)
+        {
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (t.StartsWith("Jc", StringComparison.OrdinalIgnoreCase) && t.IndexOf('=') > 0) return true;
+            }
+            return false;
         }
 
         public static string Port(string conf, int port)
         {
-            string tpl = null;
+            return Endpoint(conf, HostOf(conf), port);
+        }
+
+        /// <summary>Ставит Endpoint = host:port (host=null — оставить как есть).</summary>
+        public static string Endpoint(string conf, string host, int port)
+        {
+            string h = string.IsNullOrEmpty(host) ? HostOf(conf) : host;
+            if (string.IsNullOrEmpty(h)) return conf;
+            return SetKey(conf, "Endpoint", h + ":" + port.ToString(CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>Хост из Endpoint: "1.2.3.4:2408" -> "1.2.3.4", "[::1]:500" -> "::1".</summary>
+        public static string HostOf(string conf)
+        {
             string[] lines = conf.Replace("\r", "").Split('\n');
             for (int i = 0; i < lines.Length; i++)
             {
                 string trimmed = lines[i].Trim();
-                if (trimmed.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase))
+                if (!trimmed.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase)) continue;
+                int eq = trimmed.IndexOf('=');
+                if (eq < 0) continue;
+                string v = trimmed.Substring(eq + 1).Trim();
+                if (v.StartsWith("["))
                 {
-                    int eq = trimmed.IndexOf('=');
-                    if (eq > 0)
-                    {
-                        tpl = trimmed.Substring(eq + 1).Trim();
-                        break;
-                    }
+                    int end = v.IndexOf(']');
+                    if (end > 0) return v.Substring(1, end - 1);
+                }
+                int colon = v.LastIndexOf(':');
+                return colon > 0 ? v.Substring(0, colon) : v;
+            }
+            return "";
+        }
+
+        /// <summary>Настоящий Cloudflare-эндпоинт (а не чужой WG-сервер-релей).</summary>
+        public static bool IsCloudflare(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            string h = host.ToLowerInvariant();
+            if (h.Contains("cloudflareclient.com")) return true;
+            return h.StartsWith("162.159.") || h.StartsWith("188.114.");
+        }
+
+        /// <summary>
+        /// Кандидаты хостов для перебора. Не Cloudflare — только исходный хост
+        /// (чужой сервер слушает свой адрес, подмена сломает туннель). Cloudflare
+        /// при включённой ротации — исходный + пул anycast-IP, чтобы пережить
+        /// блокировку конкретного адреса.
+        /// </summary>
+        public static string[] Hosts(string conf)
+        {
+            string cur = HostOf(conf);
+            List<string> list = new List<string>();
+            if (!string.IsNullOrEmpty(cur)) list.Add(cur);
+            if (Opts().RotateHost && IsCloudflare(cur))
+            {
+                for (int i = 0; i < WarpHosts.Anycast.Length; i++)
+                {
+                    if (!list.Contains(WarpHosts.Anycast[i])) list.Add(WarpHosts.Anycast[i]);
                 }
             }
-            if (tpl == null) return conf;
-            int colon = tpl.LastIndexOf(':');
-            string host = tpl;
-            if (colon > 0 && tpl.IndexOf(']') < colon) host = tpl.Substring(0, colon);
-            return SetKey(conf, "Endpoint", host + ":" + port.ToString(CultureInfo.InvariantCulture));
+            return list.ToArray();
         }
     }
 

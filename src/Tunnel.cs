@@ -23,6 +23,17 @@ namespace Cborchik
                 int p = ExtraPorts[i];
                 if (!list.Contains(p)) list.Add(p);
             }
+            // случайный порядок остальных портов: одинаковая последовательность — фингерпринт
+            if (Warp.Opts().RandomPort)
+            {
+                for (int i = list.Count - 1; i > 1; i--)
+                {
+                    int j = Warp.RN(1, i + 1);
+                    int t = list[i];
+                    list[i] = list[j];
+                    list[j] = t;
+                }
+            }
             return list.ToArray();
         }
 
@@ -44,7 +55,20 @@ namespace Cborchik
             return 0;
         }
 
+        public static string Name(string confPath)
+        {
+            string name = Store.Sanitize(Path.GetFileNameWithoutExtension(confPath));
+            return name.Length == 0 ? "vpn" : name;
+        }
+
         public static string Start(string confPath, out string error)
+        {
+            return Start(confPath, null, out error);
+        }
+
+        /// <summary>Подключение с возможностью отмены: cancelled() проверяется между
+        /// попытками и во время ожидания handshake, чтобы «отмена» не ждала минуту.</summary>
+        public static string Start(string confPath, Func<bool> cancelled, out string error)
         {
             error = "";
             string text;
@@ -57,8 +81,7 @@ namespace Cborchik
                 return null;
             }
 
-            string name = Store.Sanitize(Path.GetFileNameWithoutExtension(confPath));
-            if (name.Length == 0) name = "vpn";
+            string name = Name(confPath);
             string tunPath = Path.Combine(Store.TunnelsDir(), name + ".conf");
             UTF8Encoding utf8 = new UTF8Encoding(false);
 
@@ -72,11 +95,20 @@ namespace Cborchik
                 Thread.Sleep(300);
             }
 
+            if (IsCancelled(cancelled)) { error = "отменено"; return null; }
+
             int[] ports = Ports(text);
+            string[] hosts = Warp.Hosts(text);
             for (int attempt = 0; attempt < ports.Length; attempt++)
             {
+                if (IsCancelled(cancelled)) { error = "отменено"; break; }
+
                 int port = ports[attempt];
-                string conf = Warp.Obfuscate(Warp.Port(text, port));
+                string host = hosts.Length > 0 ? hosts[attempt % hosts.Length] : null;
+                string conf = Warp.Obfuscate(Warp.Endpoint(text, host, port));
+                // диагностика: в лог попадает полный след попытки, чтобы разбирать сбои
+                Log.Write("попытка " + (attempt + 1) + "/" + ports.Length + ": "
+                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port);
                 try { File.WriteAllText(tunPath, conf, utf8); }
                 catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
 
@@ -89,9 +121,18 @@ namespace Cborchik
                 }
 
                 bool ok = false;
+                bool userStop = false;
                 for (int i = 0; i < 8; i++)
                 {
-                    Thread.Sleep(1000);
+                    // ждём секунду, но проверяем отмену каждые 200 мс — иначе тап
+                    // «отменить» не срабатывает до конца секунды, а на переборе
+                    // портов копится ощущение вечного подключения
+                    for (int s = 0; s < 5; s++)
+                    {
+                        Thread.Sleep(200);
+                        if (IsCancelled(cancelled)) { userStop = true; break; }
+                    }
+                    if (userStop) break;
                     string raw;
                     if (Engine.HasHandshake(name, out raw))
                     {
@@ -107,21 +148,42 @@ namespace Cborchik
 
                 if (ok)
                 {
-                    Store.Set("last_port", port.ToString());
-                    Log.Write("туннель поднят: " + name + ", порт " + port);
-                    return name;
+                    // handshake — не гарантия, что трафик идёт. Проверяем коротко
+                    // и, если порт «мёртвый», пробуем следующий, а не оставляем
+                    // пользователя с чёрной дырой вместо интернета.
+                    bool traffic = false;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        if (IsCancelled(cancelled)) { userStop = true; break; }
+                        if (Engine.NetOk(800)) { traffic = true; break; }
+                    }
+                    if (traffic)
+                    {
+                        Store.Set("last_port", port.ToString());
+                        Log.Write("туннель поднят: " + name + ", порт " + port + ", трафик есть");
+                        return name;
+                    }
+                    Log.Write("порт " + port + ": handshake есть, трафика нет");
                 }
 
                 string o2;
                 Engine.Uninstall(name, out o2);
-                Log.Write("порт " + port + ": handshake нет");
-                Thread.Sleep(400);
+                if (!ok) Log.Write("порт " + port + ": handshake нет");
+                if (userStop) { error = "отменено"; break; }
+                // антибан: пауза перед следующим портом со случайным разбросом —
+                // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
+                Thread.Sleep(300 + Warp.RN(0, 700));
             }
 
-            error = "handshake не получен ни на одном порту";
-            Log.Write("подключение не удалось, чищу сеть");
+            if (error.Length == 0) error = "handshake не получен ни на одном порту";
+            Log.Write("подключение не удалось (" + error + "), чищу сеть");
             Engine.ResetNetwork();
             return null;
+        }
+
+        private static bool IsCancelled(Func<bool> cancelled)
+        {
+            return cancelled != null && cancelled();
         }
 
         public static string Adopt()
@@ -143,12 +205,14 @@ namespace Cborchik
         public static void Stop(string tunnel)
         {
             if (string.IsNullOrEmpty(tunnel)) return;
+            // uninstall с коротким таймаутом: не ждём 30 с, если amneziawg.exe завис
             string o;
             Engine.Uninstall(tunnel, out o);
-            for (int i = 0; i < 10; i++)
+            // проверяем исчезновение сервиса быстро: 6 итераций × 200 мс = 1.2 с максимум
+            for (int i = 0; i < 6; i++)
             {
                 if (!Engine.ServiceExists(tunnel)) break;
-                Thread.Sleep(300);
+                Thread.Sleep(200);
             }
             Log.Write("туннель снят: " + tunnel);
         }
