@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -390,11 +391,11 @@ namespace Cborchik
                 // машине). запускаем её только если после снятия служб остался
                 // живой (Up) wintun-адаптер с маршрутом: висячий Disconnected
                 // адаптер интернет не ломает и трогать его незачем.
-                bool dirty = HasVpnAdapters();
-                if (dirty) KillAdapters();
+                bool dirty = HasVpnAdapters(tunnels);
+                if (dirty) KillAdapters(tunnels);
                 FlushDns();
                 // контроль: если адаптер был и интернета всё ещё нет — ещё проход
-                if (dirty && !NetOk(3000)) KillAdapters();
+                if (dirty && !NetOk(3000)) KillAdapters(tunnels);
                 Log.Write("сеть сброшена: туннелей снято " + tunnels.Length + (dirty ? " · адаптеры почищены" : ""));
             }
             finally
@@ -403,9 +404,19 @@ namespace Cborchik
             }
         }
 
-        /// <summary>есть ли ЖИВОЙ (Up) wintun/wireguard/amnezia адаптер. дешёвая
-        /// проверка через .NET, чтобы не поднимать PowerShell ради пустого сброса.</summary>
-        private static bool HasVpnAdapters()
+        private static bool IsOurs(string name, string desc, string[] tunnels)
+        {
+            for (int i = 0; i < tunnels.Length; i++)
+            {
+                if (string.Equals(name, tunnels[i], StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            // адаптер мог остаться от уже удалённой службы — его выдаёт драйвер
+            return desc != null && desc.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>есть ли ЖИВОЙ (Up) НАШ туннельный адаптер. Раньше проверялись все
+        /// Wintun/WireGuard адаптеры — и сброс сети сносил чужой VPN (например INCY).</summary>
+        private static bool HasVpnAdapters(string[] tunnels)
         {
             try
             {
@@ -415,6 +426,7 @@ namespace Cborchik
                     if (all[i].OperationalStatus != OperationalStatus.Up) continue;
                     string d = all[i].Description;
                     if (d == null) continue;
+                    if (!IsOurs(all[i].Name, d, tunnels)) continue;
                     if (d.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0) return true;
                     if (d.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0) return true;
                     if (d.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) >= 0) return true;
@@ -424,14 +436,103 @@ namespace Cborchik
             return false;
         }
 
-        private static void KillAdapters()
+        /// <summary>имена чужих активных VPN-адаптеров (Wintun/WireGuard/TAP).
+        /// Два туннеля одновременно не работают: чужой клиент перехватывает DNS
+        /// и default-route, наш туннель поднимается, но трафика нет.</summary>
+        public static string[] ForeignVpns()
         {
-            // один процесс PowerShell на всю чистку: три отдельных запуска
-            // растягивали сброс сети (и выход из приложения) на ~15 секунд
+            List<string> list = new List<string>();
+            try
+            {
+                string[] ours = ListTunnels();
+                NetworkInterface[] all = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i].OperationalStatus != OperationalStatus.Up) continue;
+                    string d = all[i].Description;
+                    if (d == null) continue;
+                    bool tun = d.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0
+                        || d.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0
+                        || d.IndexOf("TAP-Windows", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!tun) continue;
+                    if (IsOurs(all[i].Name, d, ours)) continue;
+                    list.Add(all[i].Name);
+                }
+            }
+            catch (Exception) { }
+            return list.ToArray();
+        }
+
+        private static void KillAdapters(string[] tunnels)
+        {
+            // фильтр только по НАШИМ именам: иначе Remove-NetAdapter сносил
+            // Wintun-адаптер работающего чужого клиента и оставлял его без сети.
+            StringBuilder list = new StringBuilder();
+            for (int i = 0; i < tunnels.Length; i++)
+            {
+                if (tunnels[i].Length == 0) continue;
+                if (list.Length > 0) list.Append(",");
+                list.Append("'").Append(tunnels[i].Replace("'", "''")).Append("'");
+            }
+            string names = "@(" + list + ")";
+            // имена адаптеров = имена наших туннелей; description — только Amnezia
             PowerShell(
-                "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*Wintun*' -or $_.InterfaceDescription -like '*WireGuard*' -or $_.InterfaceDescription -like '*Amnezia*' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
-                + "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') -and $_.ServerAddresses.Count -gt 0 } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; "
-                + "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -like '*Wintun*' -or $_.InterfaceAlias -like '*WireGuard*' -or $_.InterfaceAlias -like '*Amnezia*' } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+                "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { ($_.Name -in " + names + ") -or ($_.InterfaceDescription -like '*Amnezia*') } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
+                + "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -in " + names + ") -or ($_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; "
+                + "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -in " + names + ") -or ($_.InterfaceAlias -like '*Amnezia*') } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+        }
+
+        /// <summary>MTU туннельного адаптера. AmneziaWG ставит 8500 по умолчанию для
+        /// Wintun — при таком MTU большие пакеты уходят в UDP и теряются:
+        /// TLS-handshake проходит, а загрузка страниц виснет на ~20 с.</summary>
+        public static void SetMtu(string tunnel, int mtu)
+        {
+            if (mtu <= 0) mtu = 1280;
+            if (mtu < 576) mtu = 576;
+            if (mtu > 1420) mtu = 1420;
+            string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+            string[] fams = new string[] { "ipv4", "ipv6" };
+            for (int f = 0; f < fams.Length; f++)
+            {
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    string o;
+                    int rc = Exec(netsh, "interface " + fams[f] + " set subinterface \"" + tunnel
+                        + "\" mtu=" + mtu.ToString() + " store=active", 5000, out o);
+                    if (rc == 0) break;
+                    System.Threading.Thread.Sleep(200);
+                }
+            }
+        }
+
+        /// <summary>приоритет DNS/маршрутов нашего адаптера. Если рядом работает
+        /// чужой VPN, Windows продолжает спрашивать DNS у него и получает fake-IP:
+        /// сайты не открываются, хотя наш туннель жив. metric=1 ставит наш
+        /// адаптер первым при равных маршрутах.</summary>
+        public static void SetMetric(string tunnel, int metric)
+        {
+            if (string.IsNullOrEmpty(tunnel)) return;
+            string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+            string o;
+            Exec(netsh, "interface ipv4 set interface \"" + tunnel + "\" metric="
+                + metric.ToString() + " store=active", 5000, out o);
+        }
+
+        /// <summary>MTU из конфига (или дефолт WARP 1280).</summary>
+        public static int MtuOf(string conf)
+        {
+            if (string.IsNullOrEmpty(conf)) return 1280;
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                if (!string.Equals(t.Substring(0, eq).Trim(), "MTU", StringComparison.OrdinalIgnoreCase)) continue;
+                int v;
+                if (int.TryParse(t.Substring(eq + 1).Trim(), out v) && v >= 576 && v <= 1420) return v;
+            }
+            return 1280;
         }
 
     }

@@ -495,6 +495,15 @@ namespace Cborchik
             a.AccountId = JStr(acc, "id");
             a.License = JStr(acc, "license");
 
+            // адрес пира из ответа надёжнее hostname: DNS в РФ отдаёт мусор,
+            // а чужой VPN-клиент может подсунуть fake-IP вместо реального IP.
+            string epv4 = JStr(ep, "v4");
+            if (epv4.Length > 0)
+            {
+                int colon = epv4.LastIndexOf(':');
+                a.Endpoint = colon > 0 ? epv4.Substring(0, colon) : epv4;
+            }
+
             if (a.PublicKey.Length == 0) throw new Exception("в ответе нет публичного ключа пира");
             if (a.V4.Length == 0) throw new Exception("в ответе нет адреса");
             return a;

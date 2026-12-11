@@ -11,6 +11,7 @@ namespace Cborchik
         // порядок = вероятность для WARP: 500/2408/4500 отвечают чаще всего.
         // 8080 для UDP-WARP бесполезен — выкинут, чтобы не тратить ~5 с на перебор.
         private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 443, 53 };
+        private static readonly object Gate = new object();
 
         public static int[] Ports(string conf)
         {
@@ -72,6 +73,14 @@ namespace Cborchik
         /// попытками и во время ожидания handshake, чтобы «отмена» не ждала минуту.</summary>
         public static string Start(string confPath, Func<bool> cancelled, out string error)
         {
+            // две параллельные попытки (быстрые клики cancel→connect) ставили
+            // и снимали службу одновременно: в логе был шторм
+            // "Tunnel already installed and running" и зависший Busy.
+            lock (Gate) { return StartLocked(confPath, cancelled, out error); }
+        }
+
+        private static string StartLocked(string confPath, Func<bool> cancelled, out string error)
+        {
             error = "";
             string text;
             try { text = File.ReadAllText(confPath); }
@@ -82,6 +91,10 @@ namespace Cborchik
                 error = "в конфиге нет секции [Interface]";
                 return null;
             }
+
+            string[] foreign = Engine.ForeignVpns();
+            if (foreign.Length > 0)
+                Log.Write("внимание: активен другой VPN (" + string.Join(", ", foreign) + ") — два туннеля конфликтуют");
 
             string name = Name(confPath);
             string tunPath = Path.Combine(Store.TunnelsDir(), name + ".conf");
@@ -112,10 +125,11 @@ namespace Cborchik
 
                 int port = ports[attempt];
                 string host = hosts.Length > 0 ? hosts[attempt % hosts.Length] : null;
-                string conf = Warp.Obfuscate(Warp.Endpoint(text, host, port));
+                string conf = Split.Apply(Warp.Obfuscate(Warp.Endpoint(text, host, port)));
                 // диагностика: в лог попадает полный след попытки, чтобы разбирать сбои
                 Log.Write("попытка " + (attempt + 1) + "/" + ports.Length + ": "
-                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port);
+                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port
+                    + (Split.On() ? " · умный туннель" : ""));
                 try { File.WriteAllText(tunPath, conf, utf8); }
                 catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
 
@@ -126,6 +140,9 @@ namespace Cborchik
                     Log.Write("порт " + port + ": install rc=" + rc + " " + OneLine(outText));
                     continue;
                 }
+                // Wintun по умолчанию 8500: крупные пакеты теряются, страницы виснут.
+                Engine.SetMtu(name, Engine.MtuOf(conf));
+                Engine.SetMetric(name, 1);
 
                 bool ok = false;
                 bool userStop = false;
@@ -194,6 +211,7 @@ namespace Cborchik
             }
 
             if (error.Length == 0) error = "handshake не получен ни на одном порту";
+            if (foreign.Length > 0) error += " · закрой другой VPN (" + foreign[0] + ")";
             Log.Write("подключение не удалось (" + error + "), чищу сеть");
             Engine.ResetNetwork();
             return null;

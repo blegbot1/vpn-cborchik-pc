@@ -158,6 +158,11 @@ namespace Cborchik
         private string _upName = "";
         private string _sel = "";
         private string _lastConnName = "";
+        /// <summary>номер попытки: отмена инкрементит его, и старый поток
+        /// подключения видит, что он уже не актуален (общий _cancel сбрасывался
+        /// новым коннектом, и два потока ставили службу одновременно).</summary>
+        private volatile int _runId;
+        private volatile bool _starting;
         private string _server = "auto";
         private string _ipText = "—";
 
@@ -476,6 +481,11 @@ namespace Cborchik
                 case "params": ShowParams(); break;
                 case "autoupdate": Store.Set("autoupdate", Store.Get("autoupdate", "1") == "1" ? "0" : "1"); break;
                 case "mask": Store.Set("warp_mask", Store.Get("warp_mask", "1") == "1" ? "0" : "1"); break;
+                case "split":
+                    Split.Toggle();
+                    if (_state == St.Up) Toast("умный туннель сменится после переподключения");
+                    else Toast(Split.On() ? "умный туннель: VPN только для заблокированных" : "полный туннель: весь трафик");
+                    break;
                 case "netwatch": Store.Set("netwatch", Store.Get("netwatch", "1") == "1" ? "0" : "1"); break;
             }
         }
@@ -783,6 +793,8 @@ namespace Cborchik
             // конца (десятки секунд на перебор портов) — выглядело как вечное.
             if (_state == St.Busy) {
                 _cancel = true;
+                _runId++;
+                _starting = false;
                 // снимаем именно тот сервис, который поднимает текущая попытка:
                 // _upName ещё пуст, пока коннект не завершился
                 string tun = _pendingName;
@@ -814,13 +826,15 @@ namespace Cborchik
             string path = SelPath();
             if (path == null) { Toast("нет конфигов: импортируй или создай warp"); return; }
             if (!Engine.Present()) { Toast("движок не найден: " + Engine.Dir()); return; }
+            if (_starting) { Toast("прошлая попытка ещё закрывается — секунду"); return; }
             _cancel = false;
             _netFails = 0;
             _pendingName = Tunnel.Name(path);
             _busySince = DateTime.Now;
             _state = St.Busy;
+            _starting = true;
             _canvas.Invalidate();
-            StartThread(path);
+            StartThread(path, ++_runId);
         }
 
         /// <summary>выбрать страну/режим без подключения — подключение только круглой кнопкой</summary>
@@ -857,7 +871,7 @@ namespace Cborchik
             else Toast("выбрано: " + title + " · подключение — профилем WARP");
         }
 
-        private void StartThread(string path)
+        private void StartThread(string path, int run)
         {
             Thread t = new Thread(delegate()
             {
@@ -867,8 +881,10 @@ namespace Cborchik
                 bool cancelled = false;
                 try
                 {
-                    tun = Tunnel.Start(path, delegate() { return _cancel; }, out err);
-                    cancelled = _cancel;
+                    // run != _runId — попытку отменили/заменили новой, даже если
+                    // общий _cancel уже сброшен новым коннектом
+                    tun = Tunnel.Start(path, delegate() { return _cancel || run != _runId; }, out err);
+                    cancelled = _cancel || run != _runId;
                     if (cancelled)
                     {
                         // пользователь отменил подключение: снимаем что успело подняться
@@ -885,11 +901,11 @@ namespace Cborchik
                         bool net = false;
                         for (int k = 0; k < 2; k++)
                         {
-                            if (_cancel) break;
+                            if (_cancel || run != _runId) break;
                             if (Engine.NetOk(700)) { net = true; break; }
                             if (k == 0) Thread.Sleep(300);
                         }
-                        cancelled = _cancel;
+                        cancelled = _cancel || run != _runId;
                         if (cancelled)
                         {
                             Tunnel.Stop(tun);
@@ -922,6 +938,10 @@ namespace Cborchik
                 _cancel = false;
                 Ui(delegate
                 {
+                    // эту попытку уже отменили или заменили новой — её хвост
+                    // не должен трогать состояние и показывать «не подключилось»
+                    if (run != _runId) return;
+                    _starting = false;
                     _busySince = DateTime.MinValue;
                     _pendingName = "";
                     // туннель мог быть снят сторожем/сбросом между проверкой и этим
@@ -1719,7 +1739,7 @@ namespace Cborchik
         private void PaintVpn(Graphics g, int w, int h)
         {
             int cx = w / 2;
-            Rectangle card = new Rectangle(16, 10, w - 32, 510);
+            Rectangle card = new Rectangle(16, 10, w - 32, 562);
             Color edge = _state == St.Up ? U.A(C.Hot, 120) : U.A(C.Neon, 70);
             Card(g, card, edge, 216);
 
@@ -1798,8 +1818,12 @@ namespace Cborchik
             Txt(g, "ПИР", fLabel, C.Faint, new Rectangle(30, 489, 60, 14), StringAlignment.Near);
             Txt(g, peer, fLabel, C.GreenDim, new Rectangle(90, 489, w - 120, 14), StringAlignment.Far);
 
-            // проверка ip (по нажатию на нижнюю полоску)
-            Rectangle ipr = new Rectangle(30, 498, w - 60, 16);
+            ToggleRow(g, "split", Split.On()
+                    ? "УМНЫЙ ТУННЕЛЬ · ЗАБЛОКИРОВАННЫЕ"
+                    : "ПОЛНЫЙ ТУННЕЛЬ · ВЕСЬ ТРАФИК",
+                Split.On(), new Rectangle(24, 508, w - 48, 36));
+
+            Rectangle ipr = new Rectangle(30, 548, w - 60, 16);
             Hot("ip", ipr);
             Txt(g, "проверка ip: " + _ipText, fMicro, _hover == "ip" ? C.Neon : C.Faint, ipr, StringAlignment.Center);
         }
@@ -2315,12 +2339,13 @@ namespace Cborchik
 
             ToggleRow(g, "autoupdate", "АВТООБНОВЛЕНИЕ", Store.Get("autoupdate", "1") == "1", new Rectangle(16, 216, w - 32, 42));
             ToggleRow(g, "mask", "DPI-МАСКИРОВКА (AMNEZIAWG)", Store.Get("warp_mask", "1") == "1", new Rectangle(16, 264, w - 32, 42));
+            ToggleRow(g, "split", "УМНЫЙ ТУННЕЛЬ (VPN ТОЛЬКО ГДЕ РЕЖУТ)", Split.On(), new Rectangle(16, 312, w - 32, 42));
 
-            Button(g, "logcopy", "СКОПИРОВАТЬ ЛОГ", new Rectangle(16, 318, 176, 36), false);
-            Button(g, "logclear", "ОЧИСТИТЬ", new Rectangle(208, 318, w - 224, 36), false);
-            Button(g, "logfile", "ОТКРЫТЬ ФАЙЛ ЛОГА", new Rectangle(16, 360, w - 32, 34), false);
+            Button(g, "logcopy", "СКОПИРОВАТЬ ЛОГ", new Rectangle(16, 364, 176, 36), false);
+            Button(g, "logclear", "ОЧИСТИТЬ", new Rectangle(208, 364, w - 224, 36), false);
+            Button(g, "logfile", "ОТКРЫТЬ ФАЙЛ ЛОГА", new Rectangle(16, 406, w - 32, 34), false);
 
-            Rectangle logr = new Rectangle(16, 402, w - 32, 214);
+            Rectangle logr = new Rectangle(16, 448, w - 32, 190);
             using (GraphicsPath p = U.Round(logr, 12))
             {
                 using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
@@ -2342,12 +2367,12 @@ namespace Cborchik
                 }
             }
 
-            int y2 = 632;
+            int y2 = 648;
             Txt(g, "движок: " + Engine.Dir(), fMicro, C.Faint, new Rectangle(20, y2, w - 40, 14), StringAlignment.Near);
             Txt(g, "репозиторий: " + Updater.Repo, fMicro, C.Faint, new Rectangle(20, y2 + 16, w - 40, 14), StringAlignment.Near);
             Txt(g, "лог: " + Log.FilePath(), fMicro, C.Faint, new Rectangle(20, y2 + 32, w - 40, 14), StringAlignment.Near);
 
-            ToggleRow(g, "netwatch", "СТОРОЖ ИНТЕРНЕТА · АВТО-ОТКАТ", Store.Get("netwatch", "1") == "1", new Rectangle(16, 688, w - 32, 42));
+            ToggleRow(g, "netwatch", "СТОРОЖ ИНТЕРНЕТА · АВТО-ОТКАТ", Store.Get("netwatch", "1") == "1", new Rectangle(16, 704, w - 32, 42));
 
             Button(g, "reset", "СБРОСИТЬ СЕТЬ", new Rectangle(16, 742, w - 32, 36), false);
 
