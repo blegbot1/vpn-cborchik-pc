@@ -8,7 +8,10 @@ namespace Cborchik
 {
     internal static class Tunnel
     {
-        private static readonly int[] ExtraPorts = new int[] { 500, 443, 2408, 4500, 1701, 53, 8080 };
+        // порядок = вероятность для WARP: 500/2408/4500 отвечают чаще всего,
+        // 53/8080 у Cloudflare почти всегда мёртвые — держим их последними,
+        // чтобы не тратить на них по 10 с в начале перебора
+        private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 443, 53, 8080 };
 
         public static int[] Ports(string conf)
         {
@@ -99,6 +102,7 @@ namespace Cborchik
 
             int[] ports = Ports(text);
             string[] hosts = Warp.Hosts(text);
+            int noTraffic = 0;
             for (int attempt = 0; attempt < ports.Length; attempt++)
             {
                 if (IsCancelled(cancelled)) { error = "отменено"; break; }
@@ -122,7 +126,10 @@ namespace Cborchik
 
                 bool ok = false;
                 bool userStop = false;
-                for (int i = 0; i < 8; i++)
+                // Cloudflare отвечает handshake за доли секунды: 5 с с запасом.
+                // раньше ждали 8 с на каждый мёртвый порт — семь портов давали
+                // до минуты «вечного подключения»
+                for (int i = 0; i < 5; i++)
                 {
                     // ждём секунду, но проверяем отмену каждые 200 мс — иначе тап
                     // «отменить» не срабатывает до конца секунды, а на переборе
@@ -148,14 +155,15 @@ namespace Cborchik
 
                 if (ok)
                 {
-                    // handshake — не гарантия, что трафик идёт. Проверяем коротко
-                    // и, если порт «мёртвый», пробуем следующий, а не оставляем
-                    // пользователя с чёрной дырой вместо интернета.
+                    // handshake — не гарантия, что трафик идёт. Проверяем быстро:
+                    // NetOk(700) сам перебирает три IP и в худшем случае идёт ~2 с;
+                    // раньше 4 таких вызова подряд = до 10 с на один мёртвый порт.
                     bool traffic = false;
-                    for (int t = 0; t < 4; t++)
+                    for (int t = 0; t < 2; t++)
                     {
                         if (IsCancelled(cancelled)) { userStop = true; break; }
-                        if (Engine.NetOk(800)) { traffic = true; break; }
+                        if (Engine.NetOk(700)) { traffic = true; break; }
+                        if (t == 0) Thread.Sleep(350);
                     }
                     if (traffic)
                     {
@@ -170,9 +178,16 @@ namespace Cborchik
                 Engine.Uninstall(name, out o2);
                 if (!ok) Log.Write("порт " + port + ": handshake нет");
                 if (userStop) { error = "отменено"; break; }
+                if (ok)
+                {
+                    // handshake без трафика на трёх портах подряд — это не сеть,
+                    // а мёртвый/забаненный ключ: дальше перебирать смысла нет
+                    noTraffic++;
+                    if (noTraffic >= 3) { error = "ключ WARP не пропускает трафик — сгенерируй новый"; break; }
+                }
                 // антибан: пауза перед следующим портом со случайным разбросом —
                 // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
-                Thread.Sleep(300 + Warp.RN(0, 700));
+                Thread.Sleep(150 + Warp.RN(0, 350));
             }
 
             if (error.Length == 0) error = "handshake не получен ни на одном порту";

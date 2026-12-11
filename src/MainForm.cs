@@ -824,16 +824,12 @@ namespace Cborchik
 
         /// <summary>выбрать страну/режим без подключения — подключение только круглой кнопкой</summary>
         /// <summary>подпись активного канала: для warp-профиля всегда «WARP»,
-        /// иначе выбранная страна/режим. раньше при коннекте к WARP в статусе
-        /// висело имя файла (warp-060257) или выбранная страна.</summary>
+        /// иначе выбранная страна/режим. в простое подпись = выбранный сервер,
+        /// а не последний конфиг — иначе после WARP выбор страны ни на что
+        /// не влиял и в статусе продолжало висеть «WARP».</summary>
         private string ConnName()
         {
-            string name = _upName.Length > 0 ? _upName : _pendingName;
-            if (name.Length == 0)
-            {
-                string p = SelPath();
-                if (p != null) name = Tunnel.Name(p);
-            }
+            string name = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
             if (name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)) return "WARP";
             return Servers.Label(_server);
         }
@@ -846,8 +842,12 @@ namespace Cborchik
             _canvas.Invalidate();
             string title = Servers.Label(code);
             Log.Write("выбран сервер: " + title + " (" + code + ")");
-            if (_state == St.Up) Toast("сервер: " + title + " · канал активен");
-            else Toast("выбрано: " + title + " · подключение — круглой кнопкой");
+            if (_state == St.Up)
+            {
+                bool warp = _upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
+                Toast("сервер: " + title + (warp ? " · активен WARP" : " · канал активен"));
+            }
+            else Toast("выбрано: " + title + " · подключение — профилем WARP");
         }
 
         private void StartThread(string path)
@@ -2008,7 +2008,7 @@ namespace Cborchik
             Button(g, "rndsrv", "СЛУЧАЙНЫЙ СЕРВЕР", new Rectangle(16, 162, w - 32, 32), false);
 
             Txt(g, "СТРАНЫ", fBtn, C.Text, new Rectangle(20, 202, 160, 22), StringAlignment.Near);
-            Txt(g, "тап по строке — подключиться", fMicro, C.Faint, new Rectangle(20, 222, w - 40, 12), StringAlignment.Near);
+            Txt(g, "тап — выбрать · подключение — профилем WARP", fMicro, C.Faint, new Rectangle(20, 222, w - 40, 12), StringAlignment.Near);
 
             int listY = 240;
             int rowH = 48;
@@ -2090,7 +2090,7 @@ namespace Cborchik
 
             string status;
             if (_state == St.Up) status = "подключено · " + ConnName();
-            else if (_sel.Length > 0) status = "профиль: " + ConnName();
+            else if (_sel.Length > 0) status = "профиль: " + (_sel.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : _sel);
             else status = "ключ не сгенерирован";
             Txt(g, status, fMicro, _state == St.Up ? C.Hot : C.Dim, new Rectangle(20, 166, w - 40, 16), StringAlignment.Near);
 
