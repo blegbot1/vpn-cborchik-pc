@@ -281,40 +281,39 @@ namespace Cborchik
             string srv = Store.Get("server", "auto");
             _server = srv.Length > 0 ? srv : "auto";
 
-            string live = Tunnel.Adopt();
-            if (live != null)
+            // подбор живого туннеля и сброс сети — в фоне: awg.exe show/sc/powershell
+            // на UI-потоке давали стартовый фриз на десятки секунд
+            Thread at = new Thread(delegate()
             {
-                _upName = live;
-                _state = St.Up;
-                _upSince = DateTime.Now;
-                _sel = live;
-                // handshake — не гарантия: если трафик не идёт, снимаем туннель и возвращаем сеть
-                Thread vt = new Thread(delegate()
+                string live = null;
+                try { live = Tunnel.Adopt(); } catch (Exception) { }
+                if (live == null)
                 {
-                    if (Engine.NetOk(9000)) return;
+                    Engine.ResetNetwork();
+                    return;
+                }
+                // handshake — не гарантия: если трафик не идёт, снимаем туннель и возвращаем сеть
+                if (!Engine.NetOk(2500))
+                {
                     Log.Write("живой туннель без интернета, снимаю " + live);
                     Tunnel.Stop(live);
                     Engine.ResetNetwork();
-                    Ui(delegate
-                    {
-                        if (_upName != live) return;
-                        _upName = "";
-                        _state = St.Idle;
-                        _peerText = "—";
-                        Toast("туннель был без интернета — снял, сеть вернул");
-                        _canvas.Invalidate();
-                    });
+                    Ui(delegate { Toast("туннель был без интернета — снял, сеть вернул"); });
+                    return;
+                }
+                Ui(delegate
+                {
+                    // пока проверяли, пользователь мог начать своё подключение
+                    if (_state != St.Idle || _upName.Length > 0) return;
+                    _upName = live;
+                    _state = St.Up;
+                    _upSince = DateTime.Now;
+                    _sel = live;
+                    _canvas.Invalidate();
                 });
-                vt.IsBackground = true;
-                vt.Start();
-            }
-            else
-            {
-                // сброс сети не должен вешать старт окна (powershell/ipconfig)
-                Thread rt = new Thread(delegate() { Engine.ResetNetwork(); });
-                rt.IsBackground = true;
-                rt.Start();
-            }
+            });
+            at.IsBackground = true;
+            at.Start();
             AutoUpdate(false);
             RefreshSelCache();
         }
@@ -901,6 +900,14 @@ namespace Cborchik
                 {
                     _busySince = DateTime.MinValue;
                     _pendingName = "";
+                    // туннель мог быть снят сторожем/сбросом между проверкой и этим
+                    // колбэком — иначе UI показывал «подключено» к уже мёртвому сервису
+                    if (tun != null && !Engine.ServiceExists(tun))
+                    {
+                        Log.Write("туннель пропал до показа статуса: " + tun);
+                        tun = null;
+                        err = "туннель не удержался";
+                    }
                     if (tun == null)
                     {
                         _state = St.Idle;
