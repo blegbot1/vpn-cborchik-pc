@@ -288,12 +288,34 @@ namespace Cborchik
 
         public static string[] ListTunnels()
         {
+            // sc.exe "query type= service state= all" на этой машине идёт до 15 секунд
+            // и тормозил каждый сброс сети. список служб читается из реестра мгновенно.
+            System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
+            const string mark = "AmneziaWGTunnel$";
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Services"))
+                {
+                    if (k != null)
+                    {
+                        string[] names = k.GetSubKeyNames();
+                        for (int i = 0; i < names.Length; i++)
+                        {
+                            if (!names[i].StartsWith(mark, StringComparison.OrdinalIgnoreCase)) continue;
+                            string name = names[i].Substring(mark.Length);
+                            if (name.Length > 0 && !list.Contains(name)) list.Add(name);
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+            if (list.Count > 0) return list.ToArray();
+            // реестр недоступен — старый путь через sc
             string o;
             string sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
             Exec(sc, "query type= service state= all", 15000, out o);
-            System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
             string[] lines = o.Replace("\r", "").Split('\n');
-            const string mark = "AmneziaWGTunnel$";
             for (int i = 0; i < lines.Length; i++)
             {
                 // метка SERVICE_NAME локализована (ИМЯ_СЛУЖБЫ на ru), поэтому ищем сам префикс
@@ -321,13 +343,21 @@ namespace Cborchik
 
         // Аварийный сброс сети: снять все туннели, убить висяковые wintun-адаптеры,
         // вернуть dns и кеш. Вызывается при старте, при сбое подключения и по кнопке.
-        private static readonly object NetLock = new object();
+        private static int _resetting;
 
         public static void ResetNetwork()
         {
-            // параллельные вызовы (отмена из UI + финализация в фоновом потоке)
-            // не должны гоняться друг с другом за адаптеры/маршруты
-            lock (NetLock)
+            // параллельные вызовы (отмена из UI + финализация в фоновом потоке +
+            // сторож) раньше выстраивались в очередь: каждый ждал свой PowerShell
+            // по 15 секунд, и «не подключилось» всплывало на полминуты позже.
+            // один идущий сброс и так снимает всё — второй проход не нужен.
+            if (System.Threading.Interlocked.CompareExchange(ref _resetting, 1, 0) != 0)
+            {
+                FlushDns();
+                Log.Write("сброс сети уже идёт, повторный пропущен");
+                return;
+            }
+            try
             {
                 string[] tunnels = ListTunnels();
                 for (int i = 0; i < tunnels.Length; i++)
@@ -335,13 +365,42 @@ namespace Cborchik
                     string o;
                     Uninstall(tunnels[i], out o);
                 }
-                KillAdapters();
+                // чистка через PowerShell — самая дорогая часть (до 15-30 с на этой
+                // машине). запускаем её только если после снятия служб остался
+                // живой (Up) wintun-адаптер с маршрутом: висячий Disconnected
+                // адаптер интернет не ломает и трогать его незачем.
+                bool dirty = HasVpnAdapters();
+                if (dirty) KillAdapters();
                 FlushDns();
-                // контроль: если сервисы реально были и интернета всё ещё нет —
-                // снимаем адаптеры/маршруты ещё раз (первый проход мог не успеть)
-                if (tunnels.Length > 0 && !NetOk(3000)) KillAdapters();
-                Log.Write("сеть сброшена: туннелей снято " + tunnels.Length);
+                // контроль: если адаптер был и интернета всё ещё нет — ещё проход
+                if (dirty && !NetOk(3000)) KillAdapters();
+                Log.Write("сеть сброшена: туннелей снято " + tunnels.Length + (dirty ? " · адаптеры почищены" : ""));
             }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _resetting, 0);
+            }
+        }
+
+        /// <summary>есть ли ЖИВОЙ (Up) wintun/wireguard/amnezia адаптер. дешёвая
+        /// проверка через .NET, чтобы не поднимать PowerShell ради пустого сброса.</summary>
+        private static bool HasVpnAdapters()
+        {
+            try
+            {
+                NetworkInterface[] all = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i].OperationalStatus != OperationalStatus.Up) continue;
+                    string d = all[i].Description;
+                    if (d == null) continue;
+                    if (d.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                    if (d.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                    if (d.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                }
+            }
+            catch (Exception) { }
+            return false;
         }
 
         private static void KillAdapters()

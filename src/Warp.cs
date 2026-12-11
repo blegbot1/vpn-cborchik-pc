@@ -444,16 +444,35 @@ namespace Cborchik
                 + "\"serial_number\":\"\","
                 + "\"locale\":\"en_US\"}";
 
-            string resp;
-            using (WebClientEx wc = new WebClientEx())
+            string resp = null;
+            Exception last = null;
+            // регистрация у cloudflare периодически отваливается по таймауту
+            // (в логе: «Время ожидания операции истекло»), поэтому 3 попытки
+            // с коротким лимитом вместо одной на 25 секунд
+            for (int attempt = 0; attempt < 3 && string.IsNullOrEmpty(resp); attempt++)
             {
-                wc.Headers["User-Agent"] = "okhttp/3.12.1";
-                wc.Headers["CF-Client-Version"] = "a-6.30-3596";
-                wc.Headers["Content-Type"] = "application/json";
-                wc.Headers["Accept"] = "application/json";
-                resp = wc.UploadJson("https://api.cloudflareclient.com/v0a2158/reg", body);
+                try
+                {
+                    using (WebClientEx wc = new WebClientEx())
+                    {
+                        wc.TimeoutMs = 12000;
+                        wc.Headers["User-Agent"] = "okhttp/3.12.1";
+                        wc.Headers["CF-Client-Version"] = "a-6.30-3596";
+                        wc.Headers["Content-Type"] = "application/json";
+                        wc.Headers["Accept"] = "application/json";
+                        resp = wc.UploadJson("https://api.cloudflareclient.com/v0a2158/reg", body);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    resp = null;
+                    Log.Write("warp: регистрация " + (attempt + 1) + "/3 не удалась: " + ex.Message);
+                    if (attempt < 2) System.Threading.Thread.Sleep(400 + RN(0, 900));
+                }
             }
-            if (string.IsNullOrEmpty(resp)) throw new Exception("пустой ответ cloudflare");
+            if (string.IsNullOrEmpty(resp))
+                throw new Exception(last != null ? last.Message : "пустой ответ cloudflare");
 
             JavaScriptSerializer js = new JavaScriptSerializer();
             Dictionary<string, object> root = JDict(js.DeserializeObject(resp));
@@ -743,11 +762,13 @@ namespace Cborchik
 
     internal sealed class WebClientEx : WebClient
     {
+        public int TimeoutMs = 25000;
+
         protected override WebRequest GetWebRequest(Uri address)
         {
             WebRequest r = base.GetWebRequest(address);
             HttpWebRequest h = r as HttpWebRequest;
-            if (h != null) h.Timeout = 25000;
+            if (h != null) h.Timeout = TimeoutMs;
             return r;
         }
 

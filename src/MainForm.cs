@@ -1085,9 +1085,17 @@ namespace Cborchik
         {
             string path = SelPath();
             if (path == null) return;
+            string name = Path.GetFileNameWithoutExtension(path);
+            // удаление конфига во время подключения убивало стартующий сервис:
+            // amneziawg падал с "Unable to access interface: No such file or directory"
+            // и оставлял недоделанный туннель — сначала отмена, потом удаление
+            if (_state == St.Busy && (name == _pendingName || name == _sel))
+            {
+                Toast("идёт подключение — сначала отмени");
+                return;
+            }
             if (MessageBox.Show(this, "удалить " + Path.GetFileName(path) + "?", "vpn-cborchik",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            string name = Path.GetFileNameWithoutExtension(path);
             if (Engine.ServiceExists(name))
             {
                 Tunnel.Stop(name);

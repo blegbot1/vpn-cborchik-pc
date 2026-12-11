@@ -206,8 +206,10 @@ namespace Cborchik
         {
             if (string.IsNullOrEmpty(tunnel)) return;
             // uninstall с коротким таймаутом: не ждём 30 с, если amneziawg.exe завис
+            bool existed = Engine.ServiceExists(tunnel);
             string o;
             Engine.Uninstall(tunnel, out o);
+            if (!existed) return;
             // проверяем исчезновение сервиса быстро: 6 итераций × 200 мс = 1.2 с максимум
             for (int i = 0; i < 6; i++)
             {
