@@ -823,6 +823,21 @@ namespace Cborchik
         }
 
         /// <summary>выбрать страну/режим без подключения — подключение только круглой кнопкой</summary>
+        /// <summary>подпись активного канала: для warp-профиля всегда «WARP»,
+        /// иначе выбранная страна/режим. раньше при коннекте к WARP в статусе
+        /// висело имя файла (warp-060257) или выбранная страна.</summary>
+        private string ConnName()
+        {
+            string name = _upName.Length > 0 ? _upName : _pendingName;
+            if (name.Length == 0)
+            {
+                string p = SelPath();
+                if (p != null) name = Tunnel.Name(p);
+            }
+            if (name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)) return "WARP";
+            return Servers.Label(_server);
+        }
+
         private void SelectServer(string code)
         {
             if (string.IsNullOrEmpty(code)) return;
@@ -930,7 +945,7 @@ namespace Cborchik
                     _ping = -1;
                     for (int i = 0; i < _histDown.Length; i++) { _histDown[i] = 0; _histUp[i] = 0; }
                     Engine.FlushDns();
-                    Toast("подключено · " + Servers.Label(_server));
+                    Toast("подключено · " + ConnName());
                     _canvas.Invalidate();
                 });
             });
@@ -1725,8 +1740,8 @@ namespace Cborchik
             Txt(g, instr, fInstr, C.Text, new Rectangle(16, 258, w - 32, 18), StringAlignment.Center);
 
             string node;
-            if (_state == St.Up) node = "сервер: " + Servers.Label(_server);
-            else node = Servers.Label(_server);
+            if (_state == St.Up) node = "сервер: " + ConnName();
+            else node = ConnName();
             Hot("pick", new Rectangle(16, 276, w - 32, 20));
             Txt(g, node, fNode, C.Neon, new Rectangle(16, 278, w - 32, 18), StringAlignment.Center);
 
@@ -2074,8 +2089,8 @@ namespace Cborchik
             Button(g, "params", "ПАРАМЕТРЫ", new Rectangle(248, 118, w - 264, 42), false);
 
             string status;
-            if (_state == St.Up) status = "подключено · " + _upName;
-            else if (_sel.Length > 0) status = "профиль: " + _sel;
+            if (_state == St.Up) status = "подключено · " + ConnName();
+            else if (_sel.Length > 0) status = "профиль: " + ConnName();
             else status = "ключ не сгенерирован";
             Txt(g, status, fMicro, _state == St.Up ? C.Hot : C.Dim, new Rectangle(20, 166, w - 40, 16), StringAlignment.Near);
 
