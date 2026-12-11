@@ -35,31 +35,39 @@ namespace Cborchik
             return Path.Combine(Root(), "settings.ini");
         }
 
+        private static readonly object Gate = new object();
+
         public static void Load()
         {
-            _set = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            try
+            lock (Gate)
             {
-                string f = SettingsFile();
-                if (!File.Exists(f)) return;
-                string[] lines = File.ReadAllLines(f, Encoding.UTF8);
-                for (int i = 0; i < lines.Length; i++)
+                _set = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
                 {
-                    string ln = lines[i];
-                    int eq = ln.IndexOf('=');
-                    if (eq <= 0) continue;
-                    _set[ln.Substring(0, eq).Trim()] = ln.Substring(eq + 1).Trim();
+                    string f = SettingsFile();
+                    if (!File.Exists(f)) return;
+                    string[] lines = File.ReadAllLines(f, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string ln = lines[i];
+                        int eq = ln.IndexOf('=');
+                        if (eq <= 0) continue;
+                        _set[ln.Substring(0, eq).Trim()] = ln.Substring(eq + 1).Trim();
+                    }
                 }
+                catch (Exception ex) { Log.Write("settings load: " + ex.Message); }
             }
-            catch (Exception ex) { Log.Write("settings load: " + ex.Message); }
         }
 
         public static string Get(string key, string def)
         {
-            if (_set == null) Load();
-            string v;
-            if (_set.TryGetValue(key, out v)) return v;
-            return def;
+            lock (Gate)
+            {
+                if (_set == null) Load();
+                string v;
+                if (_set.TryGetValue(key, out v)) return v;
+                return def;
+            }
         }
 
         public static int GetInt(string key, int def)
@@ -71,9 +79,14 @@ namespace Cborchik
 
         public static void Set(string key, string val)
         {
-            if (_set == null) Load();
-            _set[key] = val;
-            Save();
+            // пишем из UI и из фоновых потоков (last_port, config) — без лока
+            // Dictionary рвался с «Collection was modified» и терял настройки
+            lock (Gate)
+            {
+                if (_set == null) Load();
+                _set[key] = val;
+                Save();
+            }
         }
 
         private static void Save()
