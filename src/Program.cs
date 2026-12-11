@@ -74,6 +74,17 @@ namespace Cborchik
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                // без этого любое исключение в отрисовке/колбэке молча роняло окно,
+                // а поднятый туннель оставался с маршрутом 0.0.0.0/0 — «нет интернета»
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
+                {
+                    Log.Write("ui-исключение: " + e.Exception);
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+                {
+                    Log.Write("фатальное исключение: " + e.ExceptionObject);
+                };
                 Store.EnsureSeedConfig();
                 Application.Run(new MainForm());
             }
