@@ -537,11 +537,6 @@ namespace Cborchik
                 case "params": ShowParams(); break;
                 case "autoupdate": Store.Set("autoupdate", Store.Get("autoupdate", "1") == "1" ? "0" : "1"); break;
                 case "mask": Store.Set("warp_mask", Store.Get("warp_mask", "1") == "1" ? "0" : "1"); break;
-                case "split":
-                    Split.Toggle();
-                    if (_state == St.Up) Toast("умный туннель сменится после переподключения");
-                    else Toast(Split.On() ? "умный туннель: VPN только для заблокированных" : "полный туннель: весь трафик");
-                    break;
                 case "netwatch": Store.Set("netwatch", Store.Get("netwatch", "1") == "1" ? "0" : "1"); break;
             }
         }
@@ -2282,16 +2277,11 @@ namespace Cborchik
             Txt(g, "ПИР", fLabel, C.Faint, new Rectangle(30, 489, 60, 14), StringAlignment.Near);
             Txt(g, peer, fLabel, C.GreenDim, new Rectangle(90, 489, w - 120, 14), StringAlignment.Far);
 
-            ToggleRow(g, "split", Split.On()
-                    ? "УМНЫЙ ТУННЕЛЬ · ТОЛЬКО ЗАБЛОКИРОВАННЫЕ"
-                    : "ПОЛНЫЙ ТУННЕЛЬ · ВЕСЬ ТРАФИК",
-                Split.On(), new Rectangle(24, 508, w - 48, 36));
-
-            Rectangle ipr = new Rectangle(30, 548, w - 60, 16);
+            Rectangle ipr = new Rectangle(30, 508, w - 60, 16);
             Hot("ip", ipr);
             Txt(g, "мой ip: " + _ipText, fMicro, _hover == "ip" ? C.Neon : C.Faint, ipr, StringAlignment.Center);
 
-            _contentH[0] = Math.Max(h - NavH, 572);
+            _contentH[0] = Math.Max(h - NavH, 532);
         }
 
         private void SessionRow(Graphics g, int x, int y, int w, string label, string val, Color vc)
@@ -2824,13 +2814,12 @@ namespace Cborchik
 
             ToggleRow(g, "autoupdate", "АВТООБНОВЛЕНИЕ", Store.Get("autoupdate", "1") == "1", new Rectangle(16, 216, w - 32, 42));
             ToggleRow(g, "mask", "DPI-МАСКИРОВКА (AMNEZIAWG)", Store.Get("warp_mask", "1") == "1", new Rectangle(16, 264, w - 32, 42));
-            ToggleRow(g, "split", "УМНЫЙ ТУННЕЛЬ (VPN ТОЛЬКО ГДЕ РЕЖУТ)", Split.On(), new Rectangle(16, 312, w - 32, 42));
 
-            Button(g, "logcopy", "СКОПИРОВАТЬ ЛОГ", new Rectangle(16, 364, 176, 36), false);
-            Button(g, "logclear", "ОЧИСТИТЬ", new Rectangle(208, 364, w - 224, 36), false);
-            Button(g, "logfile", "ОТКРЫТЬ ФАЙЛ ЛОГА", new Rectangle(16, 406, w - 32, 34), false);
+            Button(g, "logcopy", "СКОПИРОВАТЬ ЛОГ", new Rectangle(16, 316, 176, 36), false);
+            Button(g, "logclear", "ОЧИСТИТЬ", new Rectangle(208, 316, w - 224, 36), false);
+            Button(g, "logfile", "ОТКРЫТЬ ФАЙЛ ЛОГА", new Rectangle(16, 358, w - 32, 34), false);
 
-            Rectangle logr = new Rectangle(16, 448, w - 32, 190);
+            Rectangle logr = new Rectangle(16, 400, w - 32, 190);
             using (GraphicsPath p = U.Round(logr, 12))
             {
                 using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);

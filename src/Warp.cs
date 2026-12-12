@@ -570,15 +570,6 @@ namespace Cborchik
             return pool[RN(0, pool.Length)];
         }
 
-        private static Random Rng()
-        {
-            byte[] b = new byte[4];
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
-            int seed = BitConverter.ToInt32(b, 0);
-            if (seed == int.MinValue) seed = 1;
-            return new Random(seed < 0 ? -seed : seed);
-        }
-
         private static string SetKey(string text, string key, string val)
         {
             StringBuilder sb = new StringBuilder();

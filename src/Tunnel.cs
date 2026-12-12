@@ -125,11 +125,10 @@ namespace Cborchik
 
                 int port = ports[attempt];
                 string host = hosts.Length > 0 ? hosts[attempt % hosts.Length] : null;
-                string conf = Split.Apply(Warp.Obfuscate(Warp.Endpoint(text, host, port)));
+                string conf = Warp.Obfuscate(Warp.Endpoint(text, host, port));
                 // диагностика: в лог попадает полный след попытки, чтобы разбирать сбои
                 Log.Write("попытка " + (attempt + 1) + "/" + ports.Length + ": "
-                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port
-                    + (Split.On() ? " · умный туннель" : ""));
+                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port);
                 try { File.WriteAllText(tunPath, conf, utf8); }
                 catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
 
