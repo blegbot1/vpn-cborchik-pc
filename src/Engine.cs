@@ -219,6 +219,31 @@ namespace Cborchik
             return -1;
         }
 
+        /// <summary>серия TCP-замеров до узла: средний пинг и разброс (max-min).
+        /// нужно для режимов «быстрее» (средний) и «надёжнее» (средний + разброс),
+        /// а не одиночного пинга, который скачет на каждом коннекте.</summary>
+        public static void PingStats(string host, int port, int timeoutMs, int samples,
+            out int avg, out int jitter)
+        {
+            int sum = 0, ok = 0, min = int.MaxValue, max = 0;
+            if (samples < 1) samples = 1;
+            for (int i = 0; i < samples; i++)
+            {
+                int r = PingTcpOnce(host, port, timeoutMs);
+                if (r >= 0)
+                {
+                    sum += r;
+                    ok++;
+                    if (r < min) min = r;
+                    if (r > max) max = r;
+                }
+                if (i + 1 < samples) System.Threading.Thread.Sleep(60);
+            }
+            if (ok == 0) { avg = -1; jitter = 0; return; }
+            avg = sum / ok;
+            jitter = max - min;
+        }
+
         private static int PingTcpOnce(string host, int port, int timeoutMs)
         {
             try

@@ -205,10 +205,17 @@ namespace Cborchik
         private string _logText = "";
         private string[] _confNames = new string[0];
         private readonly Dictionary<string, long> _confPing = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        // разброс пинга (max-min по серии замеров) — второй критерий выбора узла
+        private readonly Dictionary<string, long> _confJit = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private DateTime _pingTs = DateTime.MinValue;
         // подпись узла: "WARP · 162.159.192.1:2408 · amneziawg" — читается один
         // раз при RefreshConfs, чтобы не дёргать диск на каждый кадр
         private readonly Dictionary<string, string> _nodeMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private int _pingAllBusy;
+
+        // режимы выбора узла на ПК: страна БС тут ни при чём, выбираем по пингу
+        private static readonly string[] ModeCodes = new string[] { "auto", "performance", "reliability" };
+        private static readonly string[] ModeCaptions = new string[] { "АВТО", "БЫСТРЕЕ", "НАДЁЖНО" };
 
         // кеш выбранного профиля (не дёргаем диск и awg на каждый кадр)
         private string _peerText = "—";
@@ -292,9 +299,8 @@ namespace Cborchik
             if (last.Length > 0) _sel = last;
             if (_sel.Length == 0 && _confNames.Length > 0) _sel = _confNames[0];
             string srv = Store.Get("server", "auto");
-            // вкладки «СЕРВЕРЫ» на ПК больше нет: страны БС не применяются (нет
-            // x64-движка), а сохранённый DE7 давал «WARP · Германия» в статусе.
-            if (!Servers.IsMode(srv)) { srv = "auto"; Store.Set("server", "auto"); }
+            // старые коды стран БС (DE7 и т.п.) больше не режимы: сбрасываем в АВТО
+            if (!IsMode(srv)) { srv = "auto"; Store.Set("server", "auto"); }
             _server = srv.Length > 0 ? srv : "auto";
 
             // подбор живого туннеля и сброс сети — в фоне: awg.exe show/sc/powershell
@@ -330,6 +336,9 @@ namespace Cborchik
             });
             at.IsBackground = true;
             at.Start();
+            // пинг узлов сразу при старте: к моменту, когда пользователь тянется
+            // к кнопке, лучший узел уже выбран, а не через 10 секунд после клика
+            PingAll();
             AutoUpdate(false);
             RefreshSelCache();
         }
@@ -467,26 +476,26 @@ namespace Cborchik
             {
                 _tab = int.Parse(id.Substring(4));
                 if (_tab == 2) RefreshLog();
+                // узлы пингуем при входе на вкладку, если данные устарели
+                if (_tab == 0 && (DateTime.Now - _pingTs).TotalSeconds > 60) PingAll();
                 return;
             }
             if (id.StartsWith("mode:"))
             {
-                SelectServer(id.Substring(5));
+                string mode = id.Substring(5);
+                if (!IsMode(mode)) return;
+                _server = mode;
+                Store.Set("server", mode);
+                bool picked = _state != St.Up && PickBest();
+                _canvas.Invalidate();
+                Toast("режим: " + ModeTitle(mode) + (picked
+                    ? " · лучший: " + NodeLabel(BestName()) + " · " + PingText(BestName())
+                    : " · пингую узлы"));
                 return;
             }
             if (id.StartsWith("wp"))
             {
                 WarpParam(id);
-                return;
-            }
-            if (id.StartsWith("srv:"))
-            {
-                SelectServer(id.Substring(4));
-                return;
-            }
-            if (id == "rndsrv")
-            {
-                SelectServer(Servers.RandomTag(new Random()));
                 return;
             }
             if (id.StartsWith("conf:"))
@@ -505,9 +514,8 @@ namespace Cborchik
             }
             switch (id)
             {
-                case "power": Toggle(); break;
-                case "pick": _tab = 1; break;
                 case "connect": Toggle(); break;
+                case "mknodes": GenerateNodes(); break;
                 case "import": ImportConf(); break;
                 case "paste": PasteConf(); break;
                 case "warp": GenerateWarp(); break;
@@ -558,7 +566,6 @@ namespace Cborchik
 
         public void PointerWheel(int delta)
         {
-            if (_tab == 0) return;
             int view = Height - NavH;
             int max = Math.Max(0, _contentH[_tab] - view);
             _scroll[_tab] -= delta / 120 * 44;
@@ -573,7 +580,7 @@ namespace Cborchik
         private string HitAt(int x, int y)
         {
             int py = y;
-            if (_tab != 0 && y < Height - NavH) py = y + _scroll[_tab];
+            if (y < Height - NavH) py = y + _scroll[_tab];
             for (int i = _hits.Count - 1; i >= 0; i--)
                 if (_hits[i].R.Contains(x, py)) return _hits[i].Id;
             return null;
@@ -809,9 +816,10 @@ namespace Cborchik
             for (int i = 0; i < paths.Length; i++) names[i] = Path.GetFileNameWithoutExtension(paths[i]);
             _confNames = names;
             _nodeMeta.Clear();
+            // подпись нужна всем профилям: на вкладке «СЕРВЕРЫ» видно и свои WG,
+            // и WARP-узлы — иначе у WG была бы пустая вторая строка
             for (int i = 0; i < names.Length; i++)
             {
-                if (names[i].IndexOf("warp", StringComparison.OrdinalIgnoreCase) < 0) continue;
                 try
                 {
                     string t = File.ReadAllText(Path.Combine(Store.ConfigsDir(), names[i] + ".conf"));
@@ -928,21 +936,111 @@ namespace Cborchik
             return res;
         }
 
-        private void SelectServer(string code)
+        private static bool IsMode(string code)
         {
-            if (string.IsNullOrEmpty(code)) return;
-            _server = code;
-            Store.Set("server", code);
-            _canvas.Invalidate();
-            string title = Servers.Label(code);
-            Log.Write("выбран сервер: " + title + " (" + code + ")");
-            if (_state == St.Up)
+            for (int i = 0; i < ModeCodes.Length; i++)
+                if (string.Equals(ModeCodes[i], code, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static string ModeTitle(string code)
+        {
+            for (int i = 0; i < ModeCodes.Length; i++)
+                if (string.Equals(ModeCodes[i], code, StringComparison.OrdinalIgnoreCase)) return ModeCaptions[i];
+            return ModeCaptions[0];
+        }
+
+        /// <summary>оценка узла под текущий режим: меньше — лучше. нет пинга — в конец.
+        /// «надёжно» штрафует разброс (max-min): узел с 40±2 стабильнее 24±30.</summary>
+        private long ScoreOf(string name)
+        {
+            long ms, jit = 0;
+            if (!_confPing.TryGetValue(name, out ms) || ms < 0) return long.MaxValue;
+            _confJit.TryGetValue(name, out jit);
+            if (string.Equals(_server, "performance", StringComparison.OrdinalIgnoreCase)) return ms;
+            if (string.Equals(_server, "reliability", StringComparison.OrdinalIgnoreCase)) return ms + jit * 2;
+            return ms + jit;
+        }
+
+        private static bool IsWarpName(string name)
+        {
+            return name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string BestName()
+        {
+            string best = null;
+            long bs = long.MaxValue;
+            for (int i = 0; i < _confNames.Length; i++)
             {
-                bool warp = _upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
-                Toast("выбрано: " + title + " · канал не менялся (" + (warp ? "WARP" : "WG") + ")");
+                string n = _confNames[i];
+                long s = ScoreOf(n);
+                if (s < bs) { bs = s; best = n; }
+                // равный пинг: WARP-узел приоритетнее чужого WG-профиля
+                else if (s == bs && best != null && IsWarpName(n) && !IsWarpName(best)) best = n;
             }
-            else if (_state == St.Busy) Toast("выбрано: " + title + " · идёт подключение");
-            else Toast("выбрано: " + title + " · подключение — круглой кнопкой");
+            return best;
+        }
+
+        /// <summary>ставит лучший узел выбранным. true — если нашёлся живой.</summary>
+        private bool PickBest()
+        {
+            string best = BestName();
+            if (best == null) return false;
+            if (!string.Equals(best, _sel, StringComparison.OrdinalIgnoreCase))
+            {
+                _sel = best;
+                Store.Set("config", best);
+                RefreshSelCache();
+            }
+            Log.Write("лучший узел (" + ModeTitle(_server) + "): " + best + " · " + PingText(best));
+            return true;
+        }
+
+        private string PingText(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "—";
+            long ms;
+            if (!_confPing.TryGetValue(name, out ms)) return "…";
+            return ms < 0 ? "таймаут" : ms + " мс";
+        }
+
+        /// <summary>человеческая подпись узла для тостов: WARP плюс endpoint.</summary>
+        private string NodeLabel(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "—";
+            string title = name.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : name;
+            string meta;
+            if (_nodeMeta.TryGetValue(name, out meta))
+            {
+                int cut = meta.IndexOf(" · ", StringComparison.Ordinal);
+                if (cut > 0) title += " " + meta.Substring(0, cut);
+            }
+            return title;
+        }
+
+        private string PingSub(string name)
+        {
+            long ms, jit;
+            if (!_confPing.TryGetValue(name, out ms) || ms < 0) return "";
+            _confJit.TryGetValue(name, out jit);
+            return jit > 0 ? "±" + jit : "";
+        }
+
+        /// <summary>список узлов под текущий режим: лучший сверху.</summary>
+        private string[] SortedNames()
+        {
+            string[] names = (string[])_confNames.Clone();
+            if (_confPing.Count == 0) return names;
+            Array.Sort(names, delegate(string a, string b)
+            {
+                long sa = ScoreOf(a), sb = ScoreOf(b);
+                if (sa != sb) return sa < sb ? -1 : 1;
+                bool wa = IsWarpName(a), wb = IsWarpName(b);
+                if (wa != wb) return wa ? -1 : 1;
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+            return names;
         }
 
         private void StartThread(string path, int run)
@@ -1176,6 +1274,47 @@ namespace Cborchik
             });
             t.IsBackground = true;
             t.Start();
+        }
+
+        /// <summary>один ключ → профиль на каждый anycast-IP Cloudflare. Нужно, чтобы
+        /// «лучший» выбирался по реальным замерам, а не по названию страны.</summary>
+        private void GenerateNodes()
+        {
+            string src = null;
+            for (int i = 0; i < _confNames.Length; i++)
+            {
+                string n = _confNames[i];
+                if (n.IndexOf("warp", StringComparison.OrdinalIgnoreCase) < 0
+                    && n.IndexOf("awg", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (string.Equals(n, _sel, StringComparison.OrdinalIgnoreCase)) { src = n; break; }
+                if (src == null) src = n;
+            }
+            if (src == null) { _tab = 1; Toast("сначала создай WARP-ключ"); return; }
+            try
+            {
+                string path = Path.Combine(Store.ConfigsDir(), src + ".conf");
+                string text = File.ReadAllText(path);
+                if (!Warp.IsCloudflare(Warp.HostOf(text)))
+                {
+                    Toast("профиль не cloudflare — узлы не создать");
+                    return;
+                }
+                int port;
+                EndpointOf(path, out port);
+                if (port <= 0) port = 2408;
+                for (int i = 0; i < WarpHosts.Anycast.Length; i++)
+                {
+                    string host = WarpHosts.Anycast[i];
+                    string conf = Warp.Endpoint(text, host, port);
+                    // PutText перезаписывает: повторный клик не плодит warp-..._2.._9
+                    Store.PutText("warp-" + host.Replace('.', '-'), conf);
+                }
+                RefreshConfs();
+                Log.Write("созданы узлы anycast: " + WarpHosts.Anycast.Length + " из " + src);
+                Toast("узлов: " + WarpHosts.Anycast.Length + " · пингую");
+                PingAll();
+            }
+            catch (Exception ex) { Toast("узлы: " + ex.Message); }
         }
 
         private void ShowConf()
@@ -1428,25 +1567,63 @@ namespace Cborchik
         private void PingAll()
         {
             if (Interlocked.CompareExchange(ref _pingAllBusy, 1, 0) != 0) return;
-            Toast("пингую профили...");
+            string[] paths = Store.Configs();
+            if (paths.Length == 0) { Interlocked.Exchange(ref _pingAllBusy, 0); return; }
+            int n = paths.Length;
+            string[] names = new string[n];
+            for (int i = 0; i < n; i++) names[i] = Path.GetFileNameWithoutExtension(paths[i]);
+            int[] avg = new int[n];
+            int[] jit = new int[n];
+            if (_state != St.Up) Toast("пингую узлы...");
             Thread t = new Thread(delegate()
             {
                 try
                 {
-                    string[] paths = Store.Configs();
-                    for (int i = 0; i < paths.Length; i++)
+                    // узлы независимы: пингуем параллельно. последовательный перебор
+                    // 11 профилей по 3 замера давал десятки секунд ожидания
+                    using (CountdownEvent ev = new CountdownEvent(n))
                     {
-                        string name = Path.GetFileNameWithoutExtension(paths[i]);
-                        int port;
-                        string host = EndpointOf(paths[i], out port);
-                        long ms = host == null ? -1 : Engine.PingTcp(host, port, 1800);
-                        _confPing[name] = ms;
+                        for (int i = 0; i < n; i++)
+                        {
+                            int idx = i;
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                try
+                                {
+                                    int port;
+                                    string host = EndpointOf(paths[idx], out port);
+                                    int a = -1, j = 0;
+                                    if (host != null) Engine.PingStats(host, port, 1200, 3, out a, out j);
+                                    avg[idx] = a;
+                                    jit[idx] = j;
+                                }
+                                catch (Exception) { avg[idx] = -1; jit[idx] = 0; }
+                                finally { ev.Signal(); }
+                            });
+                        }
+                        ev.Wait();
                     }
                 }
                 finally
                 {
-                    Interlocked.Exchange(ref _pingAllBusy, 0);
-                    Ui(delegate { Toast("пинг готов"); });
+                    // словари и выбор лучшего — только в UI-потоке, иначе Paint
+                    // читает Dictionary одновременно с записью из фонового потока
+                    Ui(delegate
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            _confPing[names[i]] = avg[i];
+                            _confJit[names[i]] = jit[i];
+                            Log.Write("пинг " + names[i] + ": "
+                                + (avg[i] < 0 ? "таймаут" : avg[i] + " мс ±" + jit[i]));
+                        }
+                        _pingTs = DateTime.Now;
+                        if (_state != St.Up) PickBest();
+                        _canvas.Invalidate();
+                        string b = BestName();
+                        Toast("пинг готов · лучший: " + NodeLabel(b) + " · " + PingText(b));
+                        Interlocked.Exchange(ref _pingAllBusy, 0);
+                    });
                 }
             });
             t.IsBackground = true;
@@ -1585,25 +1762,20 @@ namespace Cborchik
 
             PaintBackdrop(g, w, h);
 
-            if (_tab != 0)
-            {
-                int view = h - NavH;
-                int max = Math.Max(0, _contentH[_tab] - view);
-                if (_scroll[_tab] > max) _scroll[_tab] = max;
-                g.SetClip(new Rectangle(0, 0, w, view));
-                g.TranslateTransform(0, -_scroll[_tab]);
-            }
+            // скролл есть на всех вкладках: список узлов на «СЕРВЕРЫ» длиннее окна
+            int view = h - NavH;
+            int max = Math.Max(0, _contentH[_tab] - view);
+            if (_scroll[_tab] > max) _scroll[_tab] = max;
+            g.SetClip(new Rectangle(0, 0, w, view));
+            g.TranslateTransform(0, -_scroll[_tab]);
 
             if (_tab == 0) PaintVpn(g, w, h);
             else if (_tab == 1) PaintWarp(g, w, h);
             else PaintSettings(g, w, h);
 
-            if (_tab != 0)
-            {
-                g.ResetTransform();
-                g.ResetClip();
-                PaintScrollbar(g, w, h);
-            }
+            g.ResetTransform();
+            g.ResetClip();
+            PaintScrollbar(g, w, h);
 
             PaintNav(g, w, h);
             PaintToast(g, w, h);
@@ -1821,125 +1993,126 @@ namespace Cborchik
             Glow(g, s, fTitle, C.Neon, x, y);
         }
 
-        // ---------- ВПН ----------
+        // ---------- СЕРВЕРЫ ----------
 
         private void PaintVpn(Graphics g, int w, int h)
         {
-            int cx = w / 2;
-            Rectangle card = new Rectangle(16, 10, w - 32, 562);
-            Color edge = _state == St.Up ? U.A(C.Hot, 120) : U.A(C.Neon, 70);
-            Card(g, card, edge, 216);
+            SectionTitle(g, "WARP // СЕРВЕРЫ", 20, 16);
+            Txt(g, "один ключ · пинг узлов · лучший встаёт первым", fSub, C.Faint,
+                new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
 
-            // шапка карточки
-            Glow(g, "vpn-cborchik", fBrand, C.Text, 30, 20);
-
-            string status;
-            Color chipEdge, chipText;
-            if (_state == St.Up) { status = "Подключено"; chipEdge = C.Hot; chipText = C.Bright; }
-            else if (_state == St.Busy) { status = "Подключение…"; chipEdge = C.Amber; chipText = C.Bright; }
-            else { status = "Отключено"; chipEdge = U.A(C.Neon, 120); chipText = C.Text; }
-            Rectangle chip = new Rectangle(card.Right - 14 - 92, 21, 92, 24);
-            using (GraphicsPath p = U.Round(chip, 12))
+            // режимы выбора узла
+            int gap = 6;
+            int cw = (w - 32 - gap * (ModeCodes.Length - 1)) / ModeCodes.Length;
+            int cx = 16;
+            for (int i = 0; i < ModeCodes.Length; i++)
             {
-                using (SolidBrush b = new SolidBrush(U.A(chipEdge, 22))) g.FillPath(b, p);
-                using (Pen pen = new Pen(U.A(chipEdge, 200), 1f)) g.DrawPath(pen, p);
-            }
-            Txt(g, status, fChip, chipText, chip, StringAlignment.Center);
-
-            // круглая кнопка
-            PaintDial(g, cx, 154, 100);
-
-            string instr;
-            if (_state == St.Up) instr = "Нажмите для отключения";
-            else if (_state == St.Busy) instr = "устанавливаю защищённый канал...";
-            else instr = "нажми кнопку, чтобы подключиться";
-            Txt(g, instr, fInstr, C.Text, new Rectangle(16, 258, w - 32, 18), StringAlignment.Center);
-
-            string node;
-            {
-                // на ПК канал всегда WARP (или свой WG-профиль). страну БС не
-                // показываем: «WARP · Германия» звучало так, будто трафик идёт
-                // через Германию, хотя это обычный anycast Cloudflare.
-                string chan = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
-                bool warpChan;
-                if (chan.Length > 0) warpChan = chan.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
-                else
+                Rectangle r = new Rectangle(cx, 68, i == ModeCodes.Length - 1 ? w - 16 - cx : cw, 28);
+                bool on = string.Equals(_server, ModeCodes[i], StringComparison.OrdinalIgnoreCase);
+                bool hov = _hover == "mode:" + ModeCodes[i];
+                Hot("mode:" + ModeCodes[i], r);
+                using (GraphicsPath p = U.Round(r, 14))
                 {
-                    string p = SelPath();
-                    warpChan = p != null && Tunnel.Name(p).StartsWith("warp", StringComparison.OrdinalIgnoreCase);
+                    using (SolidBrush b = new SolidBrush(on ? U.A(C.Neon, 36) : U.A(C.Card, 200))) g.FillPath(b, p);
+                    using (Pen pen = new Pen(on ? C.Neon : U.A(C.Edge, 160), 1f)) g.DrawPath(pen, p);
                 }
-                if (warpChan) node = _state == St.Busy ? "WARP · подключаюсь" : "WARP";
-                else if (_state == St.Up) node = "WG · " + _upName;
-                else if (_state == St.Busy) node = "WG · " + _pendingName;
-                else
-                {
-                    string p = SelPath();
-                    node = p == null ? "профиль не выбран" : "WG · " + Tunnel.Name(p);
-                }
+                Txt(g, ModeCaptions[i], fMicro, on ? C.Bright : (hov ? C.Text : C.Faint), r, StringAlignment.Center);
+                cx += cw + gap;
             }
-            Hot("pick", new Rectangle(16, 276, w - 32, 20));
-            Txt(g, node, fNode, C.Neon, new Rectangle(16, 278, w - 32, 18), StringAlignment.Center);
 
-            // трафик
-            string l1, l2;
-            if (_state == St.Up)
+            // выбранный / лучший узел
+            Rectangle selBox = new Rectangle(16, 108, w - 32, 66);
+            Box(g, selBox, false, 12);
+            bool up = _state == St.Up;
+            bool busy = _state == St.Busy;
+            string best = BestName();
+            string shown = up ? _upName : (busy ? _pendingName : _sel);
+            if (shown == null || shown.Length == 0) shown = _sel;
+            Txt(g, "ВЫБРАНО · " + _confNames.Length + " УЗЛОВ", fMicro, C.Faint,
+                new Rectangle(selBox.X + 12, selBox.Y + 6, selBox.Width - 120, 12), StringAlignment.Near);
+            string shownTitle = shown != null && shown.Length > 0 && shown.StartsWith("warp", StringComparison.OrdinalIgnoreCase)
+                ? "WARP" : (shown != null && shown.Length > 0 ? shown : "нет профилей");
+            Txt(g, shownTitle, fRow, C.Bright, new Rectangle(selBox.X + 12, selBox.Y + 22, selBox.Width - 128, 22), StringAlignment.Near);
+            string meta;
+            if (shown == null || !_nodeMeta.TryGetValue(shown, out meta)) meta = "создай ключ во вкладке WARP";
+            Txt(g, meta, fMicro, C.Dim, new Rectangle(selBox.X + 12, selBox.Y + 45, selBox.Width - 128, 14), StringAlignment.Near);
+
+            bool pinged = shown != null && _confPing.ContainsKey(shown);
+            bool isBest = best != null && string.Equals(best, shown, StringComparison.OrdinalIgnoreCase);
+            Txt(g, PingText(shown), fValue, pinged ? (isBest ? C.Neon : C.GreenDim) : C.Faint,
+                new Rectangle(selBox.Right - 108, selBox.Y + 10, 96, 18), StringAlignment.Far);
+            string badge = up ? "ONLINE" : (isBest ? "ЛУЧШИЙ" : "");
+            Txt(g, badge, fMicro, up ? C.Hot : C.Neon,
+                new Rectangle(selBox.Right - 108, selBox.Y + 32, 96, 12), StringAlignment.Far);
+
+            Button(g, "connect", up ? "ОТКЛЮЧИТЬСЯ" : (busy ? "ОТМЕНИТЬ ПОДКЛЮЧЕНИЕ" : "ПОДКЛЮЧИТЬСЯ"),
+                new Rectangle(16, 184, w - 32, 44), true);
+
+            string line;
+            if (up)
+                line = "↓ " + U.Rate(_down) + "   ↑ " + U.Rate(_up) + (_ping >= 0 ? "   пинг " + _ping + " мс" : "")
+                    + "   " + U.Uptime(DateTime.Now - _upSince) + "   ip " + _ipText;
+            else if (busy) line = "устанавливаю канал · перебираю порты и хосты...";
+            else line = "выбери узел или жми подключиться — сам возьмёт лучший";
+            Txt(g, line, fMicro, up ? C.Hot : C.Dim, new Rectangle(20, 236, w - 40, 16), StringAlignment.Near);
+
+            // шапка списка
+            Txt(g, "УЗЛЫ", fBtn, C.Text, new Rectangle(20, 266, 120, 20), StringAlignment.Near);
+            SmallBtn(g, new Rectangle(w - 196, 260, 60, 26), "+УЗЛЫ", "mknodes");
+            SmallBtn(g, new Rectangle(w - 132, 260, 44, 26), "IP", "ip");
+            SmallBtn(g, new Rectangle(w - 82, 260, 66, 26), "ПИНГ", "pingall");
+            Txt(g, "тап — подключить · правый клик — удалить", fMicro, C.Faint,
+                new Rectangle(20, 288, w - 40, 12), StringAlignment.Near);
+
+            string[] nodes = SortedNames();
+            int listY = 308;
+            int rowH = 58;
+            int count = Math.Max(1, nodes.Length);
+            Rectangle listRect = new Rectangle(16, listY, w - 32, count * rowH + 8);
+            using (GraphicsPath p = U.Round(listRect, 12))
             {
-                l1 = "↓ " + U.Rate(_down) + "   ↑ " + U.Rate(_up) + (_ping >= 0 ? "   пинг " + _ping + " мс" : "");
-                l2 = "всего ↓ " + U.Size(_rx) + "   ↑ " + U.Size(_tx);
+                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
+                using (Pen pen = new Pen(U.A(C.Edge, 140), 1f)) g.DrawPath(pen, p);
             }
-            else { l1 = "—"; l2 = "всего ↓ —   ↑ —"; }
-            Txt(g, l1, fTraffic, C.Hot, new Rectangle(16, 300, w - 32, 19), StringAlignment.Center);
-            Txt(g, l2, fNode, C.GreenDim, new Rectangle(16, 319, w - 32, 18), StringAlignment.Center);
+            if (nodes.Length == 0)
+            {
+                Txt(g, "ключей нет · сгенерируй WARP во вкладке WARP", fMicro, C.Faint,
+                    new Rectangle(listRect.X, listRect.Y + 20, listRect.Width, 16), StringAlignment.Center);
+            }
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                string name = nodes[i];
+                string title = name.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : name;
+                int y = listY + 4 + i * rowH;
+                Rectangle row = new Rectangle(listRect.X + 6, y, listRect.Width - 12, rowH - 6);
+                bool sel = string.Equals(name, _sel, StringComparison.OrdinalIgnoreCase);
+                bool live = up && string.Equals(_upName, name, StringComparison.OrdinalIgnoreCase);
+                bool rowBest = best != null && string.Equals(best, name, StringComparison.OrdinalIgnoreCase);
+                bool hov = _hover == "conf:" + name;
+                Hot("conf:" + name, row);
+                if (sel || live || hov)
+                {
+                    using (SolidBrush b = new SolidBrush(live ? U.A(C.Hot, 22) : (sel ? U.A(C.Neon, 26) : U.A(C.Neon, 10)))) g.FillRectangle(b, row);
+                    using (SolidBrush b = new SolidBrush(live ? C.Hot : (sel ? C.Neon : U.A(C.Neon, 90)))) g.FillRectangle(b, row.X, row.Y + 8, 2, row.Height - 16);
+                }
+                string rowMeta;
+                if (!_nodeMeta.TryGetValue(name, out rowMeta)) rowMeta = "профиль";
+                Txt(g, title, fRow, (sel || live) ? C.Bright : C.Text,
+                    new Rectangle(row.X + 14, row.Y + 7, row.Width - 118, 20), StringAlignment.Near);
+                Txt(g, rowMeta, fMicro, (sel || live) ? C.Neon : C.Faint,
+                    new Rectangle(row.X + 14, row.Y + 27, row.Width - 118, 12), StringAlignment.Near);
 
-            PaintGraph(g, new Rectangle(30, 342, w - 60, 46));
+                long ms;
+                bool hasPing = _confPing.TryGetValue(name, out ms);
+                Color msCol = !hasPing ? C.Faint : (ms < 0 ? C.Purple : (rowBest ? C.Neon : C.GreenDim));
+                Txt(g, PingText(name), fValue, live ? C.Hot : msCol,
+                    new Rectangle(row.Right - 96, row.Y + 7, 82, 18), StringAlignment.Far);
+                string sub = live ? "ONLINE" : (rowBest ? "ЛУЧШИЙ" : PingSub(name));
+                Txt(g, sub, fMicro, live ? C.Hot : (rowBest ? C.Neon : C.Faint),
+                    new Rectangle(row.Right - 96, row.Y + 27, 82, 12), StringAlignment.Far);
+            }
 
-            using (Pen p = new Pen(Color.FromArgb(51, 34, 255, 208), 1f))
-                g.DrawLine(p, 30, 400, w - 30, 400);
-
-            // сессия
-            Txt(g, "СЕССИЯ", fLabel, Color.FromArgb(255, 106, 114, 120), new Rectangle(30, 407, 150, 16), StringAlignment.Near);
-            string sstate = _state == St.Up ? "ONLINE" : (_state == St.Busy ? "LINK…" : "OFFLINE");
-            Color ssc = _state == St.Up ? C.Hot : (_state == St.Busy ? C.Amber : Color.FromArgb(255, 106, 114, 120));
-            Txt(g, sstate, fLabel, ssc, new Rectangle(w - 130, 407, 100, 16), StringAlignment.Far);
-
-            long upSec = _state == St.Up ? (long)(DateTime.Now - _upSince).TotalSeconds : 0;
-            string uptime = _state == St.Up ? U.Uptime(DateTime.Now - _upSince) : "—";
-            string channel = _state == St.Up
-                ? (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : "WG")
-                : "—";
-            string avg = "—";
-            if (_state == St.Up && upSec >= 2)
-                avg = "↓ " + U.Rate(_rx / upSec) + "  ↑ " + U.Rate(_tx / upSec);
-            string peak = _state == St.Up ? "↓ " + U.Rate(_peakDown) + "  ↑ " + U.Rate(_peakUp) : "—";
-            string rx = _state == St.Up ? U.Size(_rx) : "—";
-            string tx = _state == St.Up ? U.Size(_tx) : "—";
-            string peer = _state == St.Up ? _peerText : "—";
-
-            int lx = 30, lw = 150, rxc = 210, rw = w - 240;
-            SessionRow(g, lx, 427, lw, "ВРЕМЯ", uptime, C.Hot);
-            SessionRow(g, lx, 447, lw, "КАНАЛ", channel, C.GreenDim);
-            SessionRow(g, lx, 467, lw, "СРЕДНЯЯ", avg, C.GreenDim);
-            SessionRow(g, rxc, 427, rw, "ПРИНЯТО", rx, C.Hot);
-            SessionRow(g, rxc, 447, rw, "ОТПРАВЛЕНО", tx, C.Purple);
-            SessionRow(g, rxc, 467, rw, "ПИК", peak, C.GreenDim);
-
-            Txt(g, "ПИР", fLabel, C.Faint, new Rectangle(30, 489, 60, 14), StringAlignment.Near);
-            Txt(g, peer, fLabel, C.GreenDim, new Rectangle(90, 489, w - 120, 14), StringAlignment.Far);
-
-            ToggleRow(g, "split", Split.On()
-                    ? "УМНЫЙ ТУННЕЛЬ · ЗАБЛОКИРОВАННЫЕ"
-                    : "ПОЛНЫЙ ТУННЕЛЬ · ВЕСЬ ТРАФИК",
-                Split.On(), new Rectangle(24, 508, w - 48, 36));
-
-            Rectangle ipr = new Rectangle(30, 548, w - 60, 16);
-            Hot("ip", ipr);
-            Txt(g, "проверка ip: " + _ipText, fMicro, _hover == "ip" ? C.Neon : C.Faint, ipr, StringAlignment.Center);
-        }
-
-        private void SessionRow(Graphics g, int x, int y, int w, string label, string val, Color vc)
-        {
-            Txt(g, label, fLabel, C.Faint, new Rectangle(x, y, w / 2, 15), StringAlignment.Near);
-            Txt(g, val, fValue, val == "—" ? C.Faint : vc, new Rectangle(x + w / 2, y, w - w / 2, 15), StringAlignment.Far);
+            _contentH[0] = Math.Max(h - NavH, listY + count * rowH + 28);
         }
 
         private string PeerOf(string tunnel)
@@ -2099,110 +2272,6 @@ namespace Cborchik
                 }
             }
             using (Pen pen = new Pen(c, 1.4f)) g.DrawLines(pen, pts);
-        }
-
-        // ---------- СЕРВЕРЫ ----------
-
-        private void PaintServers(Graphics g, int w, int h)
-        {
-            SectionTitle(g, "СЕРВЕРЫ", 20, 16);
-            Txt(g, "выбери страну · на ПК туннель WARP", fSub, C.Neon, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
-
-            // режимы как в телефоне
-            int chipY = 66;
-            int gap = 6;
-            int[] cw = new int[4];
-            string[] titles = Servers.ModeTitles;
-            int avail = w - 32 - gap * 3;
-            int baseW = avail / 4;
-            for (int i = 0; i < 4; i++)
-            {
-                cw[i] = baseW;
-                if (i == 3) cw[i] = avail - baseW * 3;
-            }
-            int cx = 16;
-            for (int i = 0; i < 4; i++)
-            {
-                Rectangle r = new Rectangle(cx, chipY, cw[i], 26);
-                bool on = string.Equals(_server, Servers.Modes[i], StringComparison.OrdinalIgnoreCase);
-                bool hov = _hover == "mode:" + Servers.Modes[i];
-                Hot("mode:" + Servers.Modes[i], r);
-                using (GraphicsPath p = U.Round(r, 13))
-                {
-                    using (SolidBrush b = new SolidBrush(on ? U.A(C.Neon, 36) : U.A(C.Card, 200))) g.FillPath(b, p);
-                    using (Pen pen = new Pen(on ? C.Neon : U.A(C.Edge, 160), 1f)) g.DrawPath(pen, p);
-                }
-                Txt(g, titles[i], fMicro, on ? C.Bright : (hov ? C.Text : C.Faint), r, StringAlignment.Center);
-                cx += cw[i] + gap;
-            }
-
-            // выбранный сервер
-            Rectangle selBox = new Rectangle(16, 102, w - 32, 52);
-            Box(g, selBox, false, 12);
-            Txt(g, "ВЫБРАНО", fMicro, C.Faint, new Rectangle(selBox.X + 12, selBox.Y + 5, 120, 12), StringAlignment.Near);
-            Txt(g, Servers.Label(_server), fRow, C.Bright, new Rectangle(selBox.X + 12, selBox.Y + 20, selBox.Width - 96, 22), StringAlignment.Near);
-            string chan = _state != St.Up ? "OFF"
-                : (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP ON" : "WG ON");
-            Txt(g, chan, fMicro, _state == St.Up ? C.Hot : C.Faint,
-                new Rectangle(selBox.Right - 78, selBox.Y + 18, 66, 16), StringAlignment.Far);
-            Txt(g, Servers.All.Length + " серверов", fMicro, C.Faint,
-                new Rectangle(selBox.Right - 100, selBox.Y + 5, 88, 12), StringAlignment.Far);
-
-            Button(g, "rndsrv", "СЛУЧАЙНЫЙ СЕРВЕР", new Rectangle(16, 162, w - 32, 32), false);
-
-            Txt(g, "СТРАНЫ", fBtn, C.Text, new Rectangle(20, 202, 160, 22), StringAlignment.Near);
-            Txt(g, "тап — только выбрать · ПК соединяется через WARP", fMicro, C.Faint, new Rectangle(20, 222, w - 40, 12), StringAlignment.Near);
-
-            int listY = 240;
-            int rowH = 48;
-            int count = Servers.All.Length;
-            Rectangle listRect = new Rectangle(16, listY, w - 32, count * rowH + 8);
-            using (GraphicsPath p = U.Round(listRect, 12))
-            {
-                using (SolidBrush b = new SolidBrush(U.A(C.Card, 238))) g.FillPath(b, p);
-                using (Pen pen = new Pen(U.A(C.Edge, 140), 1f)) g.DrawPath(pen, p);
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                Servers.Srv s = Servers.All[i];
-                int y = listY + 4 + i * rowH;
-                Rectangle row = new Rectangle(listRect.X + 6, y, listRect.Width - 12, rowH - 6);
-                bool sel = string.Equals(_server, s.Tag, StringComparison.OrdinalIgnoreCase);
-                bool hov = _hover == "srv:" + s.Tag;
-                Hot("srv:" + s.Tag, row);
-
-                if (sel || hov)
-                {
-                    using (SolidBrush b = new SolidBrush(sel ? U.A(C.Neon, 28) : U.A(C.Neon, 12))) g.FillRectangle(b, row);
-                    using (SolidBrush b = new SolidBrush(sel ? C.Neon : U.A(C.Neon, 90))) g.FillRectangle(b, row.X, row.Y + 6, 2, row.Height - 12);
-                }
-
-                FlagBox(g, new Rectangle(row.X + 12, row.Y + 10, 32, 22), s.Base);
-                Txt(g, s.Title, fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 54, row.Y + 5, row.Width - 128, 20), StringAlignment.Near);
-                string sub = "бс · " + s.Tag.ToLowerInvariant();
-                Txt(g, sub, fMicro, sel ? C.Neon : C.Faint, new Rectangle(row.X + 54, row.Y + 24, row.Width - 128, 12), StringAlignment.Near);
-            }
-
-            _contentH[1] = listY + count * rowH + 24;
-        }
-
-        /// <summary>квадратик с кодом страны вместо эмодзи (GDI+ цветные флаги не рисует)</summary>
-        private void FlagBox(Graphics g, Rectangle r, string code)
-        {
-            int hash = 0;
-            for (int i = 0; i < code.Length; i++) hash = hash * 31 + code[i];
-            int h = Math.Abs(hash);
-            Color a = Color.FromArgb(255, 40 + h % 80, 90 + (h / 7) % 90, 110 + (h / 13) % 90);
-            Color b = Color.FromArgb(255, 12 + h % 30, 26 + (h / 5) % 30, 38 + (h / 11) % 40);
-            using (GraphicsPath p = U.Round(r, 6))
-            {
-                using (LinearGradientBrush br = new LinearGradientBrush(r, U.A(a, 210), U.A(b, 220), 45f))
-                    g.FillPath(br, p);
-                using (Pen pen = new Pen(U.A(C.Neon, 70), 1f)) g.DrawPath(pen, p);
-            }
-            using (Font f = new Font("Consolas", 7.5f, FontStyle.Bold))
-                Txt(g, code, f, Color.FromArgb(235, 236, 255, 255), r, StringAlignment.Center);
         }
 
         // ---------- WARP ----------
@@ -2432,7 +2501,7 @@ namespace Cborchik
         private void PaintSettings(Graphics g, int w, int h)
         {
             SectionTitle(g, "НАСТРОЙКИ // СИСТЕМА", 20, 16);
-            Txt(g, "диагностика ядра · свои серверы — во вкладке WARP", fSub, C.Faint,
+            Txt(g, "диагностика ядра · узлы и пинг — во вкладке СЕРВЕРЫ", fSub, C.Faint,
                 new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
 
             Rectangle core = new Rectangle(16, 66, w - 32, 88);
@@ -2515,9 +2584,9 @@ namespace Cborchik
             using (Pen p = new Pen(U.A(C.Neon, 40), 1f))
                 g.DrawLine(p, 0, y, w, y);
 
-            // страны БС на ПК не используются (нет x64-движка): вкладка «СЕРВЕРЫ»
-            // только путала — выбираешь Германию, а подключение всё равно WARP.
-            string[] labels = new string[] { "ВПН", "WARP", "НАСТРОЙКИ" };
+            // вкладка «СЕРВЕРЫ» — это реальные профили: WARP-узлы и свои WG,
+            // с пингом и автовыбором лучшего. стран БС тут нет.
+            string[] labels = new string[] { "СЕРВЕРЫ", "WARP", "НАСТРОЙКИ" };
             int n = labels.Length;
             int cw = w / n;
             for (int i = 0; i < n; i++)
