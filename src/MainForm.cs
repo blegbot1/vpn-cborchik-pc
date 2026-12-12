@@ -868,7 +868,7 @@ namespace Cborchik
                 bool warp = _upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
                 Toast("сервер: " + title + (warp ? " · активен WARP" : " · канал активен"));
             }
-            else Toast("выбрано: " + title + " · подключение — профилем WARP");
+            else Toast("выбрано: " + title + " · на ПК туннель WARP");
         }
 
         private void StartThread(string path, int run)
@@ -1798,7 +1798,9 @@ namespace Cborchik
 
             long upSec = _state == St.Up ? (long)(DateTime.Now - _upSince).TotalSeconds : 0;
             string uptime = _state == St.Up ? U.Uptime(DateTime.Now - _upSince) : "—";
-            string channel = _state == St.Up ? "WARP / WG" : "—";
+            string channel = _state == St.Up
+                ? (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : "WG")
+                : "—";
             string avg = "—";
             if (_state == St.Up && upSec >= 2)
                 avg = "↓ " + U.Rate(_rx / upSec) + "  ↑ " + U.Rate(_tx / upSec);
@@ -1998,7 +2000,7 @@ namespace Cborchik
         private void PaintServers(Graphics g, int w, int h)
         {
             SectionTitle(g, "СЕРВЕРЫ", 20, 16);
-            Txt(g, "выбери страну и подключись", fSub, C.Neon, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
+            Txt(g, "выбери страну · на ПК туннель WARP", fSub, C.Neon, new Rectangle(20, 44, w - 40, 14), StringAlignment.Near);
 
             // режимы как в телефоне
             int chipY = 66;
@@ -2041,7 +2043,7 @@ namespace Cborchik
             Button(g, "rndsrv", "СЛУЧАЙНЫЙ СЕРВЕР", new Rectangle(16, 162, w - 32, 32), false);
 
             Txt(g, "СТРАНЫ", fBtn, C.Text, new Rectangle(20, 202, 160, 22), StringAlignment.Near);
-            Txt(g, "тап — выбрать · подключение — профилем WARP", fMicro, C.Faint, new Rectangle(20, 222, w - 40, 12), StringAlignment.Near);
+            Txt(g, "тап — только выбрать · ПК соединяется через WARP", fMicro, C.Faint, new Rectangle(20, 222, w - 40, 12), StringAlignment.Near);
 
             int listY = 240;
             int rowH = 48;
@@ -2333,8 +2335,8 @@ namespace Cborchik
             Txt(g, "UI    vpn-cborchik · pc edition", fMicro, C.GreenDim,
                 new Rectangle(core.X + 12, core.Y + 54, core.Width - 24, 16), StringAlignment.Near);
 
-            Button(g, "update", "ОБНОВИТЬ С ГИТХАБА", new Rectangle(16, 166, 224, 40), true);
-            Txt(g, "обновление: " + (Store.Get("autoupdate", "1") == "1" ? "авто" : "выкл"), fMicro, C.Faint,
+            Button(g, "update", "ОБНОВИТЬ", new Rectangle(16, 166, 224, 40), true);
+            Txt(g, "обновления: " + (Store.Get("autoupdate", "1") == "1" ? "авто" : "выкл"), fMicro, C.Faint,
                 new Rectangle(248, 166, w - 264, 40), StringAlignment.Near);
 
             ToggleRow(g, "autoupdate", "АВТООБНОВЛЕНИЕ", Store.Get("autoupdate", "1") == "1", new Rectangle(16, 216, w - 32, 42));

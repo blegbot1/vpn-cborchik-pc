@@ -178,11 +178,23 @@ namespace Cborchik
                     // handshake — не гарантия, что трафик идёт. Проверяем быстро:
                     // NetOk(700) сам перебирает три IP и в худшем случае идёт ~2 с;
                     // раньше 4 таких вызова подряд = до 10 с на один мёртвый порт.
+                    // важно: NetOk видит интернет и когда трафик уходит в ЧУЖОЙ vpn
+                    // (INCY и т.п.), поэтому дополнительно требуем рост RX на нашем
+                    // адаптере — иначе показывали «подключено», а данные шли мимо.
                     bool traffic = false;
                     for (int t = 0; t < 2; t++)
                     {
                         if (IsCancelled(cancelled)) { userStop = true; break; }
-                        if (Engine.NetOk(700)) { traffic = true; break; }
+                        long before = Engine.ReadStats(name).Rx;
+                        bool net = Engine.NetOk(700);
+                        long after = before;
+                        for (int w = 0; w < 5; w++)
+                        {
+                            after = Engine.ReadStats(name).Rx;
+                            if (after > before + 256) break;
+                            Thread.Sleep(150);
+                        }
+                        if (net && after > before + 256) { traffic = true; break; }
                         if (t == 0) Thread.Sleep(350);
                     }
                     if (traffic)

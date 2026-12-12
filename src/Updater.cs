@@ -29,11 +29,11 @@ namespace Cborchik
                 wc.Headers["Accept"] = "application/vnd.github+json";
                 json = wc.GetText("https://api.github.com/repos/" + Repo + "/releases/latest");
             }
-            if (string.IsNullOrEmpty(json)) throw new Exception("пустой ответ github");
+            if (string.IsNullOrEmpty(json)) throw new Exception("пустой ответ сервера обновлений");
 
             JavaScriptSerializer js = new JavaScriptSerializer();
             IDictionary<string, object> root = js.DeserializeObject(json) as IDictionary<string, object>;
-            if (root == null) throw new Exception("не разобрал ответ github");
+            if (root == null) throw new Exception("не разобрал ответ сервера обновлений");
 
             UpdateInfo info = new UpdateInfo();
             object tag;
