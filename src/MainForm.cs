@@ -205,6 +205,9 @@ namespace Cborchik
         private string _logText = "";
         private string[] _confNames = new string[0];
         private readonly Dictionary<string, long> _confPing = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        // подпись узла: "WARP · 162.159.192.1:2408 · amneziawg" — читается один
+        // раз при RefreshConfs, чтобы не дёргать диск на каждый кадр
+        private readonly Dictionary<string, string> _nodeMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private int _pingAllBusy;
 
         // кеш выбранного профиля (не дёргаем диск и awg на каждый кадр)
@@ -805,6 +808,20 @@ namespace Cborchik
             string[] names = new string[paths.Length];
             for (int i = 0; i < paths.Length; i++) names[i] = Path.GetFileNameWithoutExtension(paths[i]);
             _confNames = names;
+            _nodeMeta.Clear();
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (names[i].IndexOf("warp", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                try
+                {
+                    string t = File.ReadAllText(Path.Combine(Store.ConfigsDir(), names[i] + ".conf"));
+                    string ep = Warp.EndpointOf(t);
+                    bool awg = t.IndexOf("Jc =", StringComparison.OrdinalIgnoreCase) >= 0
+                        || t.IndexOf("Jc=", StringComparison.OrdinalIgnoreCase) >= 0;
+                    _nodeMeta[names[i]] = (ep.Length > 0 ? ep : "endpoint?") + (awg ? " · amneziawg" : " · wireguard");
+                }
+                catch (Exception) { }
+            }
             bool found = false;
             for (int i = 0; i < names.Length; i++) if (names[i] == _sel) found = true;
             if (!found) _sel = names.Length > 0 ? names[0] : "";
@@ -2270,8 +2287,11 @@ namespace Cborchik
                     using (SolidBrush b = new SolidBrush(sel ? C.Neon : U.A(C.Neon, 90))) g.FillRectangle(b, row.X, row.Y + 6, 2, row.Height - 12);
                 }
                 bool live = _state == St.Up && _upName == warps[i];
-                Txt(g, warps[i], fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 14, row.Y + 6, row.Width - 100, 20), StringAlignment.Near);
-                Txt(g, live ? "ONLINE" : "warp / amneziawg", fMicro, live ? C.Hot : C.Faint,
+                string meta;
+                if (!_nodeMeta.TryGetValue(warps[i], out meta)) meta = "warp / amneziawg";
+                string title = warps[i].StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : warps[i];
+                Txt(g, title, fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 14, row.Y + 6, row.Width - 100, 20), StringAlignment.Near);
+                Txt(g, live ? "ONLINE" : meta, fMicro, live ? C.Hot : C.Faint,
                     new Rectangle(row.X + 14, row.Y + 25, row.Width - 100, 12), StringAlignment.Near);
                 Txt(g, live ? "ON" : "OFF", fMicro, live ? C.Hot : C.Faint,
                     new Rectangle(row.Right - 56, row.Y + 14, 42, 14), StringAlignment.Far);

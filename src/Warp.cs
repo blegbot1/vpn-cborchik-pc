@@ -716,6 +716,21 @@ namespace Cborchik
             return SetKey(conf, "Endpoint", h + ":" + port.ToString(CultureInfo.InvariantCulture));
         }
 
+        /// <summary>Endpoint строкой как в конфиге: "162.159.192.1:2408".</summary>
+        public static string EndpointOf(string conf)
+        {
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (!t.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase)) continue;
+                int eq = t.IndexOf('=');
+                if (eq < 0) continue;
+                return t.Substring(eq + 1).Trim();
+            }
+            return "";
+        }
+
         /// <summary>Хост из Endpoint: "1.2.3.4:2408" -> "1.2.3.4", "[::1]:500" -> "::1".</summary>
         public static string HostOf(string conf)
         {
