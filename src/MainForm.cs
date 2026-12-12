@@ -837,16 +837,17 @@ namespace Cborchik
             StartThread(path, ++_runId);
         }
 
-        /// <summary>выбрать страну/режим без подключения — подключение только круглой кнопкой</summary>
-        /// <summary>подпись активного канала: для warp-профиля всегда «WARP»,
-        /// иначе выбранная страна/режим. в простое подпись = выбранный сервер,
-        /// а не последний конфиг — иначе после WARP выбор страны ни на что
-        /// не влиял и в статусе продолжало висеть «WARP».</summary>
+        /// <summary>подпись активного канала: warp-профиль всегда «WARP»,
+        /// свой WG-профиль — его имя (раньше показывалась выбранная страна,
+        /// и статус врал, что подключён не тот конфиг). в простое — выбранная
+        /// страна/режим, чтобы выбор было видно до подключения.</summary>
         private string ConnName()
         {
             string name = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
-            string res = name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)
-                ? "WARP" : Servers.Label(_server);
+            string res;
+            if (name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)) res = "WARP";
+            else if (!string.IsNullOrEmpty(name)) res = name;
+            else res = Servers.Label(_server);
             if (res != _lastConnName)
             {
                 _lastConnName = res;
@@ -866,9 +867,10 @@ namespace Cborchik
             if (_state == St.Up)
             {
                 bool warp = _upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
-                Toast("сервер: " + title + (warp ? " · активен WARP" : " · канал активен"));
+                Toast("выбрано: " + title + " · канал не менялся (" + (warp ? "WARP" : "WG") + ")");
             }
-            else Toast("выбрано: " + title + " · на ПК туннель WARP");
+            else if (_state == St.Busy) Toast("выбрано: " + title + " · идёт подключение");
+            else Toast("выбрано: " + title + " · подключение — круглой кнопкой");
         }
 
         private void StartThread(string path, int run)
@@ -1769,8 +1771,13 @@ namespace Cborchik
             Txt(g, instr, fInstr, C.Text, new Rectangle(16, 258, w - 32, 18), StringAlignment.Center);
 
             string node;
-            if (_state == St.Up) node = "сервер: " + ConnName();
-            else node = ConnName();
+            if (_state == St.Up)
+            {
+                if (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase))
+                    node = "WARP · выбрано: " + Servers.Label(_server);
+                else node = "WG · " + _upName;
+            }
+            else node = Servers.Label(_server);
             Hot("pick", new Rectangle(16, 276, w - 32, 20));
             Txt(g, node, fNode, C.Neon, new Rectangle(16, 278, w - 32, 18), StringAlignment.Center);
 
@@ -2035,7 +2042,9 @@ namespace Cborchik
             Box(g, selBox, false, 12);
             Txt(g, "ВЫБРАНО", fMicro, C.Faint, new Rectangle(selBox.X + 12, selBox.Y + 5, 120, 12), StringAlignment.Near);
             Txt(g, Servers.Label(_server), fRow, C.Bright, new Rectangle(selBox.X + 12, selBox.Y + 20, selBox.Width - 96, 22), StringAlignment.Near);
-            Txt(g, _state == St.Up ? "ONLINE" : "OFFLINE", fMicro, _state == St.Up ? C.Hot : C.Faint,
+            string chan = _state != St.Up ? "OFF"
+                : (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP ON" : "WG ON");
+            Txt(g, chan, fMicro, _state == St.Up ? C.Hot : C.Faint,
                 new Rectangle(selBox.Right - 78, selBox.Y + 18, 66, 16), StringAlignment.Far);
             Txt(g, Servers.All.Length + " серверов", fMicro, C.Faint,
                 new Rectangle(selBox.Right - 100, selBox.Y + 5, 88, 12), StringAlignment.Far);
@@ -2074,8 +2083,6 @@ namespace Cborchik
                 Txt(g, s.Title, fRow, sel ? C.Bright : C.Text, new Rectangle(row.X + 54, row.Y + 5, row.Width - 128, 20), StringAlignment.Near);
                 string sub = "бс · " + s.Tag.ToLowerInvariant();
                 Txt(g, sub, fMicro, sel ? C.Neon : C.Faint, new Rectangle(row.X + 54, row.Y + 24, row.Width - 128, 12), StringAlignment.Near);
-                if (sel && _state == St.Up)
-                    Txt(g, "ONLINE", fMicro, C.Hot, new Rectangle(row.Right - 70, row.Y + 14, 58, 14), StringAlignment.Far);
             }
 
             _contentH[1] = listY + count * rowH + 24;
