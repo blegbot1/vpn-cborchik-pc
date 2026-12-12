@@ -208,9 +208,12 @@ namespace Cborchik
         // разброс пинга (max-min по серии замеров) — второй критерий выбора узла
         private readonly Dictionary<string, long> _confJit = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private DateTime _pingTs = DateTime.MinValue;
-        // подпись узла: "WARP · 162.159.192.1:2408 · amneziawg" — читается один
-        // раз при RefreshConfs, чтобы не дёргать диск на каждый кадр
+        // подпись узла: "WARP · Нидерланды" + endpoint — читается один раз
+        // при RefreshConfs, чтобы не дёргать диск на каждый кадр
         private readonly Dictionary<string, string> _nodeMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // страна и край Cloudflare по cdn-cgi/trace (реальные, не нарисованные)
+        private readonly Dictionary<string, string> _nodeLoc = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _nodeColo = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private int _pingAllBusy;
 
         // режимы выбора узла на ПК: страна БС тут ни при чём, выбираем по пингу
@@ -475,6 +478,7 @@ namespace Cborchik
             if (id.StartsWith("tab:"))
             {
                 _tab = int.Parse(id.Substring(4));
+                Log.Write("ui: вкладка " + _tab);
                 if (_tab == 2) RefreshLog();
                 // узлы пингуем при входе на вкладку, если данные устарели
                 if (_tab == 0 && (DateTime.Now - _pingTs).TotalSeconds > 60) PingAll();
@@ -579,10 +583,18 @@ namespace Cborchik
 
         private string HitAt(int x, int y)
         {
-            int py = y;
-            if (y < Height - NavH) py = y + _scroll[_tab];
+            // вкладки живут в нижней полосе и НЕ скроллятся. Раньше при
+            // прокрутке y+scroll мог попасть в эту полосу, и клик в середине
+            // экрана открывал WARP/настройки. Разделяем два слоя.
+            bool nav = y >= Height - NavH;
+            int py = nav ? y : y + _scroll[_tab];
             for (int i = _hits.Count - 1; i >= 0; i--)
-                if (_hits[i].R.Contains(x, py)) return _hits[i].Id;
+            {
+                Hit h = _hits[i];
+                bool hNav = h.Id != null && h.Id.StartsWith("tab:");
+                if (hNav != nav) continue;
+                if (h.R.Contains(x, py)) return h.Id;
+            }
             return null;
         }
 
@@ -1002,14 +1014,72 @@ namespace Cborchik
             if (string.IsNullOrEmpty(name)) return "—";
             long ms;
             if (!_confPing.TryGetValue(name, out ms)) return "…";
-            return ms < 0 ? "таймаут" : ms + " мс";
+            // пинг хранится в десятых мс: 0.4 мс вместо «0 мс» на anycast
+            return ms < 0 ? "таймаут"
+                : (ms / 10.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " мс";
         }
 
-        /// <summary>человеческая подпись узла для тостов: WARP плюс endpoint.</summary>
+        /// <summary>страна выхода WARP по loc из cdn-cgi/trace. Только реальные
+        /// данные Cloudflare; если трассировка не удалась — просто «WARP».</summary>
+        private string WarpTitle(string name)
+        {
+            string loc;
+            if (_nodeLoc.TryGetValue(name, out loc) && !string.IsNullOrEmpty(loc))
+                return "WARP · " + CountryName(loc);
+            return "WARP";
+        }
+
+        private static string CountryName(string loc)
+        {
+            switch ((loc ?? "").ToUpperInvariant())
+            {
+                case "RU": return "Россия";
+                case "NL": return "Нидерланды";
+                case "DE": return "Германия";
+                case "FR": return "Франция";
+                case "GB": return "Британия";
+                case "US": return "США";
+                case "CA": return "Канада";
+                case "FI": return "Финляндия";
+                case "SE": return "Швеция";
+                case "NO": return "Норвегия";
+                case "DK": return "Дания";
+                case "PL": return "Польша";
+                case "CZ": return "Чехия";
+                case "AT": return "Австрия";
+                case "CH": return "Швейцария";
+                case "IT": return "Италия";
+                case "ES": return "Испания";
+                case "PT": return "Португалия";
+                case "RO": return "Румыния";
+                case "BG": return "Болгария";
+                case "RS": return "Сербия";
+                case "UA": return "Украина";
+                case "KZ": return "Казахстан";
+                case "TR": return "Турция";
+                case "GE": return "Грузия";
+                case "AM": return "Армения";
+                case "AE": return "ОАЭ";
+                case "IL": return "Израиль";
+                case "IN": return "Индия";
+                case "SG": return "Сингапур";
+                case "JP": return "Япония";
+                case "KR": return "Корея";
+                case "HK": return "Гонконг";
+                case "BR": return "Бразилия";
+                case "AU": return "Австралия";
+                case "LV": return "Латвия";
+                case "LT": return "Литва";
+                case "EE": return "Эстония";
+                default: return loc;
+            }
+        }
+
+        /// <summary>человеческая подпись узла для тостов: WARP, страна плюс endpoint.</summary>
         private string NodeLabel(string name)
         {
             if (string.IsNullOrEmpty(name)) return "—";
-            string title = name.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : name;
+            string title = IsWarpName(name) ? WarpTitle(name) : name;
             string meta;
             if (_nodeMeta.TryGetValue(name, out meta))
             {
@@ -1024,7 +1094,9 @@ namespace Cborchik
             long ms, jit;
             if (!_confPing.TryGetValue(name, out ms) || ms < 0) return "";
             _confJit.TryGetValue(name, out jit);
-            return jit > 0 ? "±" + jit : "";
+            return jit > 0
+                ? "±" + (jit / 10.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                : "";
         }
 
         /// <summary>список узлов под текущий режим: лучший сверху.</summary>
@@ -1574,6 +1646,8 @@ namespace Cborchik
             for (int i = 0; i < n; i++) names[i] = Path.GetFileNameWithoutExtension(paths[i]);
             int[] avg = new int[n];
             int[] jit = new int[n];
+            string[] loc = new string[n];
+            string[] colo = new string[n];
             if (_state != St.Up) Toast("пингую узлы...");
             Thread t = new Thread(delegate()
             {
@@ -1593,7 +1667,25 @@ namespace Cborchik
                                     int port;
                                     string host = EndpointOf(paths[idx], out port);
                                     int a = -1, j = 0;
-                                    if (host != null) Engine.PingStats(host, port, 1200, 3, out a, out j);
+                                    if (host != null)
+                                    {
+                                        Engine.PingStats(host, port, 1200, 3, out a, out j);
+                                        // для WARP-узлов заодно узнаём реальную страну
+                                        // выхода (cdn-cgi/trace); чужой WG не трогаем
+                                        if (IsWarpName(names[idx]))
+                                        {
+                                            string lo, co;
+                                            // trace иногда отваливается по таймауту:
+                                            // один повтор, чтобы страна не мигала
+                                            if (!Engine.NodeTrace(host, 2500, out lo, out co))
+                                                Engine.NodeTrace(host, 2500, out lo, out co);
+                                            if (!string.IsNullOrEmpty(lo))
+                                            {
+                                                loc[idx] = lo;
+                                                colo[idx] = co;
+                                            }
+                                        }
+                                    }
                                     avg[idx] = a;
                                     jit[idx] = j;
                                 }
@@ -1614,8 +1706,14 @@ namespace Cborchik
                         {
                             _confPing[names[i]] = avg[i];
                             _confJit[names[i]] = jit[i];
+                            if (!string.IsNullOrEmpty(loc[i])) _nodeLoc[names[i]] = loc[i];
+                            if (!string.IsNullOrEmpty(colo[i])) _nodeColo[names[i]] = colo[i];
                             Log.Write("пинг " + names[i] + ": "
-                                + (avg[i] < 0 ? "таймаут" : avg[i] + " мс ±" + jit[i]));
+                                + (avg[i] < 0 ? "таймаут"
+                                    : (avg[i] / 10.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                                      + " мс ±"
+                                      + (jit[i] / 10.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))
+                                + (!string.IsNullOrEmpty(loc[i]) ? " · " + loc[i] + "/" + colo[i] : ""));
                         }
                         _pingTs = DateTime.Now;
                         if (_state != St.Up) PickBest();
@@ -2030,11 +2128,18 @@ namespace Cborchik
             if (shown == null || shown.Length == 0) shown = _sel;
             Txt(g, "ВЫБРАНО · " + _confNames.Length + " УЗЛОВ", fMicro, C.Faint,
                 new Rectangle(selBox.X + 12, selBox.Y + 6, selBox.Width - 120, 12), StringAlignment.Near);
-            string shownTitle = shown != null && shown.Length > 0 && shown.StartsWith("warp", StringComparison.OrdinalIgnoreCase)
-                ? "WARP" : (shown != null && shown.Length > 0 ? shown : "нет профилей");
+            string shownTitle = shown != null && shown.Length > 0
+                ? (IsWarpName(shown) ? WarpTitle(shown) : shown)
+                : "нет профилей";
             Txt(g, shownTitle, fRow, C.Bright, new Rectangle(selBox.X + 12, selBox.Y + 22, selBox.Width - 128, 22), StringAlignment.Near);
             string meta;
             if (shown == null || !_nodeMeta.TryGetValue(shown, out meta)) meta = "создай ключ во вкладке WARP";
+            else
+            {
+                string edge;
+                if (IsWarpName(shown) && _nodeColo.TryGetValue(shown, out edge) && edge.Length > 0)
+                    meta = edge + " · " + meta;
+            }
             Txt(g, meta, fMicro, C.Dim, new Rectangle(selBox.X + 12, selBox.Y + 45, selBox.Width - 128, 14), StringAlignment.Near);
 
             bool pinged = shown != null && _confPing.ContainsKey(shown);
@@ -2082,7 +2187,7 @@ namespace Cborchik
             for (int i = 0; i < nodes.Length; i++)
             {
                 string name = nodes[i];
-                string title = name.StartsWith("warp", StringComparison.OrdinalIgnoreCase) ? "WARP" : name;
+                string title = IsWarpName(name) ? WarpTitle(name) : name;
                 int y = listY + 4 + i * rowH;
                 Rectangle row = new Rectangle(listRect.X + 6, y, listRect.Width - 12, rowH - 6);
                 bool sel = string.Equals(name, _sel, StringComparison.OrdinalIgnoreCase);

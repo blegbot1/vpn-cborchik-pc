@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 
@@ -219,9 +220,10 @@ namespace Cborchik
             return -1;
         }
 
-        /// <summary>серия TCP-замеров до узла: средний пинг и разброс (max-min).
-        /// нужно для режимов «быстрее» (средний) и «надёжнее» (средний + разброс),
-        /// а не одиночного пинга, который скачет на каждом коннекте.</summary>
+        /// <summary>серия TCP-замеров до узла: средний пинг и разброс (max-min)
+        /// в ДЕСЯТЫХ долях миллисекунды. Целые мс на anycast Cloudflare всегда
+        /// давали 0, и «0 мс» выглядело как сломанный пинг. Нужно для режимов
+        /// «быстрее» (средний) и «надёжнее» (средний + разброс).</summary>
         public static void PingStats(string host, int port, int timeoutMs, int samples,
             out int avg, out int jitter)
         {
@@ -229,7 +231,7 @@ namespace Cborchik
             if (samples < 1) samples = 1;
             for (int i = 0; i < samples; i++)
             {
-                int r = PingTcpOnce(host, port, timeoutMs);
+                int r = PingTcpOnceTenths(host, port, timeoutMs);
                 if (r >= 0)
                 {
                     sum += r;
@@ -242,6 +244,97 @@ namespace Cborchik
             if (ok == 0) { avg = -1; jitter = 0; return; }
             avg = sum / ok;
             jitter = max - min;
+        }
+
+        /// <summary>TCP-замер с точностью 0.1 мс: (int)ElapsedMilliseconds терял
+        /// всё быстрее миллисекунды, а до ближнего anycast Cloudflare 0.2–0.8 мс.</summary>
+        private static int PingTcpOnceTenths(string host, int port, int timeoutMs)
+        {
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(host);
+                IPAddress ip = null;
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork) { ip = addrs[i]; break; }
+                }
+                if (ip == null && addrs.Length > 0) ip = addrs[0];
+                if (ip == null) return -1;
+
+                using (TcpClient c = new TcpClient())
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    IAsyncResult ar = c.BeginConnect(ip, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return -1;
+                    c.EndConnect(ar);
+                    sw.Stop();
+                    long tenths = sw.ElapsedTicks * 10000L / Stopwatch.Frequency;
+                    if (tenths > int.MaxValue) tenths = int.MaxValue;
+                    return (int)tenths;
+                }
+            }
+            catch (Exception) { return -1; }
+        }
+
+        /// <summary>реальный край Cloudflare для узла: https cdn-cgi/trace с SNI
+        /// cloudflare.com. loc — страна выхода, colo — датацентр (AMS/DME/...).
+        /// Это честная география: WARP выходит именно в этом colo, никаких
+        /// нарисованных стран.</summary>
+        public static bool NodeTrace(string host, int timeoutMs, out string loc, out string colo)
+        {
+            loc = null;
+            colo = null;
+            if (string.IsNullOrEmpty(host)) return false;
+            if (timeoutMs < 1000) timeoutMs = 1000;
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(host);
+                IPAddress ip = null;
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork) { ip = addrs[i]; break; }
+                }
+                if (ip == null && addrs.Length > 0) ip = addrs[0];
+                if (ip == null) return false;
+
+                using (TcpClient c = new TcpClient())
+                {
+                    IAsyncResult ar = c.BeginConnect(ip, 443, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+                    c.EndConnect(ar);
+                    c.ReceiveTimeout = timeoutMs;
+                    using (SslStream ssl = new SslStream(c.GetStream(), false,
+                        delegate { return true; }))
+                    {
+                        ssl.ReadTimeout = timeoutMs;
+                        ssl.AuthenticateAsClient("cloudflare.com");
+                        byte[] req = Encoding.ASCII.GetBytes(
+                            "GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\n"
+                            + "User-Agent: vpn-cborchik\r\nConnection: close\r\n\r\n");
+                        ssl.Write(req);
+                        ssl.Flush();
+
+                        StringBuilder sb = new StringBuilder();
+                        byte[] buf = new byte[1024];
+                        Stopwatch sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < timeoutMs && sb.Length < 4096)
+                        {
+                            int r = ssl.Read(buf, 0, buf.Length);
+                            if (r <= 0) break;
+                            sb.Append(Encoding.ASCII.GetString(buf, 0, r));
+                        }
+                        string[] lines = sb.ToString().Replace("\r\n", "\n").Split('\n');
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string t = lines[i].Trim();
+                            if (t.StartsWith("loc=")) loc = t.Substring(4).Trim();
+                            else if (t.StartsWith("colo=")) colo = t.Substring(5).Trim();
+                        }
+                        return !string.IsNullOrEmpty(loc);
+                    }
+                }
+            }
+            catch (Exception) { return false; }
         }
 
         private static int PingTcpOnce(string host, int port, int timeoutMs)
