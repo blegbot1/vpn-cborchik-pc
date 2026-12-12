@@ -130,14 +130,24 @@ namespace Cborchik
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("@echo off");
             sb.AppendLine("cd /d \"%~dp0\"");
+            sb.AppendLine("set /a n=0");
             sb.AppendLine(":wait");
+            // ждём не бесконечно: если рядом висит вторая копия, обновление всё
+            // равно применится через минуту, а не зависнет навсегда
+            sb.AppendLine("set /a n+=1");
+            sb.AppendLine("if %n% gtr 60 goto apply");
             sb.AppendLine("tasklist /fi \"imagename eq vpn-cborchik.exe\" 2>nul | find /i \"vpn-cborchik.exe\" >nul");
-            sb.AppendLine("if not errorlevel 1 ( timeout /t 1 /nobreak >nul & goto wait )");
-            sb.AppendLine("xcopy \"%~dp0payload\\*\" \"" + appDir + "\" /E /Y /I >nul");
+            // ping вместо timeout: timeout падает без консоли/при перенаправленном вводе
+            // и цикл мгновенно доходил до xcopy по занятому exe
+            sb.AppendLine("if not errorlevel 1 ( ping -n 2 127.0.0.1 >nul & goto wait )");
+            sb.AppendLine(":apply");
+            sb.AppendLine("if not exist \"" + appDir + "\" mkdir \"" + appDir + "\"");
+            sb.AppendLine("xcopy \"%~dp0payload\\*\" \"" + appDir + "\" /E /Y /I /H >nul");
+            sb.AppendLine("cd /d \"" + appDir + "\"");
             sb.AppendLine("start \"\" \"" + appDir + "\\vpn-cborchik.exe\"");
             sb.AppendLine("del \"%~f0\"");
             File.WriteAllText(bat, sb.ToString(), Encoding.Default);
-            Log.Write("обновление: применяю через " + bat);
+            Log.Write("обновление: применяю через " + bat + " -> " + appDir);
 
             ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"");
             psi.UseShellExecute = false;

@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.3";
+            return "1.4";
         }
 
         [STAThread]
@@ -212,7 +212,14 @@ namespace Cborchik
                 WarpAccount a = Warp.Register();
                 Check("warp register", true, a.V4 + " / " + a.PublicKey.Substring(0, 8) + "...");
                 string conf = Warp.BuildConf(a);
-                Check("warp conf", conf.IndexOf("PrivateKey = " + a.PrivateKey) >= 0 && conf.IndexOf("Jc =") >= 0, conf.Length + " байт");
+                // маску проверяем только когда она включена: с warp_mask=0
+                // BuildConf честно отдаёт чистый WireGuard без Jc/I1..I5,
+                // и старый тест падал на рабочем конфиге.
+                bool mask = Store.Get("warp_mask", "1") == "1";
+                Check("warp conf", conf.IndexOf("PrivateKey = " + a.PrivateKey) >= 0 &&
+                      conf.IndexOf("Endpoint", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                      (!mask || conf.IndexOf("Jc =") >= 0),
+                      conf.Length + " байт" + (mask ? "" : " · маска off"));
                 Check("warp порты", Tunnel.Ports(conf).Length >= 5, null);
             }
             catch (Exception ex)

@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -165,6 +166,8 @@ namespace Cborchik
         private volatile bool _starting;
         private string _server = "auto";
         private string _ipText = "—";
+        /// <summary>результат последней проверки обновлений для вкладки НАСТРОЙКИ</summary>
+        private string _updStatus = "обновления: авто";
 
         private long _rx, _tx, _prevRx, _prevTx;
         private DateTime _prevTs = DateTime.Now;
@@ -273,6 +276,7 @@ namespace Cborchik
             _ui.Tick += delegate { Tick(); };
             _ui.Start();
 
+            EnsureShortcut();
             Log.Write("--- старт ui, версия " + Program.Version() + ", движок=" + (Engine.Present() ? "ok" : "нет"));
             Load += delegate { OnLoaded(); };
         }
@@ -285,6 +289,9 @@ namespace Cborchik
             if (last.Length > 0) _sel = last;
             if (_sel.Length == 0 && _confNames.Length > 0) _sel = _confNames[0];
             string srv = Store.Get("server", "auto");
+            // вкладки «СЕРВЕРЫ» на ПК больше нет: страны БС не применяются (нет
+            // x64-движка), а сохранённый DE7 давал «WARP · Германия» в статусе.
+            if (!Servers.IsMode(srv)) { srv = "auto"; Store.Set("server", "auto"); }
             _server = srv.Length > 0 ? srv : "auto";
 
             // подбор живого туннеля и сброс сети — в фоне: awg.exe show/sc/powershell
@@ -338,6 +345,40 @@ namespace Cborchik
             IntPtr h = bmp.GetHicon();
             bmp.Dispose();
             return Icon.FromHandle(h);
+        }
+
+        /// <summary>Ярлыки в меню Пуск/на рабочем столе всегда указывают на текущий exe.
+        /// Раньше установка оставляла ярлык на C:\Program Files\..., а после переноса/удаления
+        /// он вёл в пустоту и юзер запускал старую копию из загрузок — отсюда «есть обновление,
+        /// но версия та же».</summary>
+        private static void EnsureShortcut()
+        {
+            try
+            {
+                string exe = Application.ExecutablePath;
+                string work = Path.GetDirectoryName(exe);
+                string menu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "vpn-cborchik");
+                Directory.CreateDirectory(menu);
+                MakeLnk(Path.Combine(menu, "vpn-cborchik.lnk"), exe, work);
+                string desk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "vpn-cborchik.lnk");
+                // рабочий стол не навязываем: правим ярлык только если он уже был
+                if (File.Exists(desk)) MakeLnk(desk, exe, work);
+            }
+            catch (Exception ex) { Log.Write("ярлык: " + ex.Message); }
+        }
+
+        private static void MakeLnk(string path, string target, string work)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return;
+            object shell = Activator.CreateInstance(shellType);
+            object lnk = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+            Type lt = lnk.GetType();
+            lt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
+            lt.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { work });
+            lt.InvokeMember("IconLocation", BindingFlags.SetProperty, null, lnk, new object[] { target });
+            lt.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { "vpn-cborchik — WARP/WireGuard VPN" });
+            lt.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
         }
 
         private void EnsureTray()
@@ -422,7 +463,7 @@ namespace Cborchik
             if (id.StartsWith("tab:"))
             {
                 _tab = int.Parse(id.Substring(4));
-                if (_tab == 3) RefreshLog();
+                if (_tab == 2) RefreshLog();
                 return;
             }
             if (id.StartsWith("mode:"))
@@ -556,7 +597,7 @@ namespace Cborchik
         {
             _tick++;
             Heartbeat();
-            if (_tab == 3 && _tick % 2 == 0) RefreshLog();
+            if (_tab == 2 && _tick % 2 == 0) RefreshLog();
 
             // сторож зависшего подключения: если Busy висит дольше 2 минут
             // (зависший install/uninstall), принудительно отменяем и чистим сеть
@@ -698,7 +739,7 @@ namespace Cborchik
                     try
                     {
                         int n;
-                        if (int.TryParse(File.ReadAllText(tabf).Trim(), out n) && n >= 0 && n < 4)
+                        if (int.TryParse(File.ReadAllText(tabf).Trim(), out n) && n >= 0 && n < 3)
                         {
                             _tab = n;
                             if (n == 3) RefreshLog();
@@ -826,6 +867,15 @@ namespace Cborchik
             string path = SelPath();
             if (path == null) { Toast("нет конфигов: импортируй или создай warp"); return; }
             if (!Engine.Present()) { Toast("движок не найден: " + Engine.Dir()); return; }
+            // чужой TUN-VPN забирает маршруты/DNS: наш handshake проходит, а трафик
+            // уходит в чужой туннель → «handshake есть, трафика нет» и 40 секунд
+            // перебора портов. Лучше сразу сказать, что закрыть.
+            string[] foreign = Engine.ForeignVpns();
+            if (foreign.Length > 0)
+            {
+                Toast("закрой другой VPN: " + string.Join(", ", foreign));
+                return;
+            }
             if (_starting) { Toast("прошлая попытка ещё закрывается — секунду"); return; }
             _cancel = false;
             _netFails = 0;
@@ -838,16 +888,21 @@ namespace Cborchik
         }
 
         /// <summary>подпись активного канала: warp-профиль всегда «WARP»,
-        /// свой WG-профиль — его имя (раньше показывалась выбранная страна,
-        /// и статус врал, что подключён не тот конфиг). в простое — выбранная
-        /// страна/режим, чтобы выбор было видно до подключения.</summary>
+        /// свой WG-профиль — его имя. в простое — тоже имя профиля, а не
+        /// выбранная страна БС: на ПК страна ни на что не влияет.</summary>
         private string ConnName()
         {
             string name = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
             string res;
             if (name != null && name.StartsWith("warp", StringComparison.OrdinalIgnoreCase)) res = "WARP";
             else if (!string.IsNullOrEmpty(name)) res = name;
-            else res = Servers.Label(_server);
+            else
+            {
+                string p = SelPath();
+                if (p == null) res = "профиль не выбран";
+                else if (Tunnel.Name(p).StartsWith("warp", StringComparison.OrdinalIgnoreCase)) res = "WARP";
+                else res = Tunnel.Name(p);
+            }
             if (res != _lastConnName)
             {
                 _lastConnName = res;
@@ -1452,10 +1507,16 @@ namespace Cborchik
                     bool newer = Updater.IsNewer(info.Tag, Program.Version());
                     if (!newer)
                     {
-                        if (manual) Ui(delegate { Toast("последняя версия " + info.Tag); });
-                        Log.Write("обновление: актуально, последняя " + info.Tag);
+                        string mine = Program.Version();
+                        Ui(delegate
+                        {
+                            _updStatus = "обновления: у тебя " + mine + ", последняя " + info.Tag;
+                            if (manual) Toast("обновлений нет · у тебя " + mine + ", последняя " + info.Tag);
+                        });
+                        Log.Write("обновление: нет, у тебя " + mine + ", последняя " + info.Tag);
                         return;
                     }
+                    Ui(delegate { _updStatus = "обновления: доступно " + info.Tag; });
                     Log.Write("обновление: доступно " + info.Tag);
                     if (manual)
                     {
@@ -1468,19 +1529,27 @@ namespace Cborchik
                     }
                     else
                     {
-                        if (Store.Get("update_cached_tag", "") == info.Tag) return;
+                        if (Store.Get("update_cached_tag", "") == info.Tag)
+                        {
+                            Ui(delegate { _updStatus = "обновления: " + info.Tag + " ждёт перезапуска"; });
+                            return;
+                        }
                     }
+                    Ui(delegate { _updStatus = "обновления: качаю " + info.Tag; _canvas.Invalidate(); });
                     string zip = Updater.Download(info);
-                    Store.Set("update_cached_tag", info.Tag);
                     Invoke((MethodInvoker)delegate
                     {
                         Updater.ApplyAndRestart(zip);
+                        // только после успешного запуска bat: иначе сбой копирования
+                        // навсегда блокировал повторную попытку автообновления
+                        Store.Set("update_cached_tag", info.Tag);
                         CloseApp();
                     });
                 }
                 catch (Exception ex)
                 {
                     Log.Write("обновление: " + ex.Message);
+                    Ui(delegate { _updStatus = "обновления: ошибка — " + ex.Message; });
                     if (manual) Ui(delegate { Toast("обновление: " + ex.Message); });
                 }
             });
@@ -1509,8 +1578,7 @@ namespace Cborchik
             }
 
             if (_tab == 0) PaintVpn(g, w, h);
-            else if (_tab == 1) PaintServers(g, w, h);
-            else if (_tab == 2) PaintWarp(g, w, h);
+            else if (_tab == 1) PaintWarp(g, w, h);
             else PaintSettings(g, w, h);
 
             if (_tab != 0)
@@ -1771,13 +1839,27 @@ namespace Cborchik
             Txt(g, instr, fInstr, C.Text, new Rectangle(16, 258, w - 32, 18), StringAlignment.Center);
 
             string node;
-            if (_state == St.Up)
             {
-                if (_upName.StartsWith("warp", StringComparison.OrdinalIgnoreCase))
-                    node = "WARP · выбрано: " + Servers.Label(_server);
-                else node = "WG · " + _upName;
+                // на ПК канал всегда WARP (или свой WG-профиль). страну БС не
+                // показываем: «WARP · Германия» звучало так, будто трафик идёт
+                // через Германию, хотя это обычный anycast Cloudflare.
+                string chan = _state == St.Busy ? _pendingName : (_state == St.Up ? _upName : "");
+                bool warpChan;
+                if (chan.Length > 0) warpChan = chan.StartsWith("warp", StringComparison.OrdinalIgnoreCase);
+                else
+                {
+                    string p = SelPath();
+                    warpChan = p != null && Tunnel.Name(p).StartsWith("warp", StringComparison.OrdinalIgnoreCase);
+                }
+                if (warpChan) node = _state == St.Busy ? "WARP · подключаюсь" : "WARP";
+                else if (_state == St.Up) node = "WG · " + _upName;
+                else if (_state == St.Busy) node = "WG · " + _pendingName;
+                else
+                {
+                    string p = SelPath();
+                    node = p == null ? "профиль не выбран" : "WG · " + Tunnel.Name(p);
+                }
             }
-            else node = Servers.Label(_server);
             Hot("pick", new Rectangle(16, 276, w - 32, 20));
             Txt(g, node, fNode, C.Neon, new Rectangle(16, 278, w - 32, 18), StringAlignment.Center);
 
@@ -2200,7 +2282,7 @@ namespace Cborchik
             Button(g, "delete", "УДАЛИТЬ", new Rectangle(136, by, 112, 34), false);
             Button(g, "folder", "ПАПКА", new Rectangle(256, by, w - 272, 34), false);
 
-            _contentH[2] = by + 34 + 16;
+            _contentH[1] = by + 34 + 16;
         }
 
         private void PaintWarpParams(Graphics g, int w, int h)
@@ -2242,7 +2324,7 @@ namespace Cborchik
             y = PToggle(g, w, y, "wprdns", "СЛУЧАЙНЫЙ DNS ИЗ ПУЛА", o.RandomDns);
             y = PToggle(g, w, y, "wprhost", "РОТАЦИЯ ANYCAST-IP ПРИ БАНЕ", o.RotateHost);
 
-            _contentH[2] = y + 16;
+            _contentH[1] = y + 16;
         }
 
         private int PRow(Graphics g, int w, int y, string label, string val, string minusId, string plusId)
@@ -2339,11 +2421,11 @@ namespace Cborchik
                 new Rectangle(core.X + 12, core.Y + 10, core.Width - 24, 16), StringAlignment.Near);
             Txt(g, "TUN   WINTUN → WARP / WIREGUARD", fMicro, C.GreenDim,
                 new Rectangle(core.X + 12, core.Y + 32, core.Width - 24, 16), StringAlignment.Near);
-            Txt(g, "UI    vpn-cborchik · pc edition", fMicro, C.GreenDim,
+            Txt(g, "UI    vpn-cborchik " + Program.Version() + " · pc edition", fMicro, C.GreenDim,
                 new Rectangle(core.X + 12, core.Y + 54, core.Width - 24, 16), StringAlignment.Near);
 
-            Button(g, "update", "ОБНОВИТЬ", new Rectangle(16, 166, 224, 40), true);
-            Txt(g, "обновления: " + (Store.Get("autoupdate", "1") == "1" ? "авто" : "выкл"), fMicro, C.Faint,
+            Button(g, "update", "ПРОВЕРИТЬ", new Rectangle(16, 166, 224, 40), true);
+            Txt(g, _updStatus, fMicro, C.Faint,
                 new Rectangle(248, 166, w - 264, 40), StringAlignment.Near);
 
             ToggleRow(g, "autoupdate", "АВТООБНОВЛЕНИЕ", Store.Get("autoupdate", "1") == "1", new Rectangle(16, 216, w - 32, 42));
@@ -2388,7 +2470,7 @@ namespace Cborchik
             Txt(g, "vpn-cborchik  //  автор: vpn-ot-cvetika", fFooter, U.A(C.Neon, 220),
                 new Rectangle(0, 792, w, 22), StringAlignment.Center);
 
-            _contentH[3] = 828;
+            _contentH[2] = 828;
         }
 
         // ---------- навигация / тосты ----------
@@ -2413,7 +2495,9 @@ namespace Cborchik
             using (Pen p = new Pen(U.A(C.Neon, 40), 1f))
                 g.DrawLine(p, 0, y, w, y);
 
-            string[] labels = new string[] { "ВПН", "СЕРВЕРЫ", "WARP", "НАСТРОЙКИ" };
+            // страны БС на ПК не используются (нет x64-движка): вкладка «СЕРВЕРЫ»
+            // только путала — выбираешь Германию, а подключение всё равно WARP.
+            string[] labels = new string[] { "ВПН", "WARP", "НАСТРОЙКИ" };
             int n = labels.Length;
             int cw = w / n;
             for (int i = 0; i < n; i++)
@@ -2450,12 +2534,6 @@ namespace Cborchik
                     g.DrawLine(p, cx, cy - 10, cx, cy - 3);
                 }
                 else if (kind == 1)
-                {
-                    g.DrawRectangle(p, cx - 8, cy - 7, 16, 4);
-                    g.DrawRectangle(p, cx - 8, cy - 1, 16, 4);
-                    g.DrawRectangle(p, cx - 8, cy + 5, 16, 4);
-                }
-                else if (kind == 2)
                 {
                     g.DrawLine(p, cx - 2, cy - 9, cx - 6, cy + 1);
                     g.DrawLine(p, cx - 6, cy + 1, cx - 1, cy + 1);

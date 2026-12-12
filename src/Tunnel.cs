@@ -175,27 +175,33 @@ namespace Cborchik
 
                 if (ok)
                 {
-                    // handshake — не гарантия, что трафик идёт. Проверяем быстро:
-                    // NetOk(700) сам перебирает три IP и в худшем случае идёт ~2 с;
-                    // раньше 4 таких вызова подряд = до 10 с на один мёртвый порт.
-                    // важно: NetOk видит интернет и когда трафик уходит в ЧУЖОЙ vpn
-                    // (INCY и т.п.), поэтому дополнительно требуем рост RX на нашем
-                    // адаптере — иначе показывали «подключено», а данные шли мимо.
+                    // handshake — не гарантия, что трафик идёт: адаптер Wintun
+                    // поднимается и получает маршруты для AllowedIPs не мгновенно.
+                    // в умном туннеле маршрутов ~60 штук, они добавляются по одному,
+                    // и первая же проверка уходила мимо туннеля — RX не рос, порт
+                    // помечался мёртвым, хотя через пару секунд туннель рабочий.
+                    bool up = false;
+                    for (int i = 0; i < 15; i++)
+                    {
+                        if (IsCancelled(cancelled)) { userStop = true; break; }
+                        if (Engine.ReadStats(name).Up) { up = true; break; }
+                        Thread.Sleep(100);
+                    }
+                    // требуем рост RX на нашем адаптере: NetOk видит интернет и
+                    // когда трафик уходит в ЧУЖОЙ vpn (INCY и т.п.), поэтому
+                    // одного NetOk мало — он тут только чтобы разбудить туннель
                     bool traffic = false;
-                    for (int t = 0; t < 2; t++)
+                    for (int t = 0; t < 6 && up && !userStop; t++)
                     {
                         if (IsCancelled(cancelled)) { userStop = true; break; }
                         long before = Engine.ReadStats(name).Rx;
-                        bool net = Engine.NetOk(700);
-                        long after = before;
-                        for (int w = 0; w < 5; w++)
+                        Engine.NetOk(400);
+                        for (int w = 0; w < 3; w++)
                         {
-                            after = Engine.ReadStats(name).Rx;
-                            if (after > before + 256) break;
-                            Thread.Sleep(150);
+                            Thread.Sleep(120);
+                            if (Engine.ReadStats(name).Rx > before + 256) { traffic = true; break; }
                         }
-                        if (net && after > before + 256) { traffic = true; break; }
-                        if (t == 0) Thread.Sleep(350);
+                        if (traffic) break;
                     }
                     if (traffic)
                     {
@@ -203,7 +209,8 @@ namespace Cborchik
                         Log.Write("туннель поднят: " + name + ", порт " + port + ", трафик есть");
                         return name;
                     }
-                    Log.Write("порт " + port + ": handshake есть, трафика нет");
+                    Log.Write("порт " + port + ": handshake есть, трафика нет"
+                        + (up ? "" : " (адаптер не поднялся)"));
                 }
 
                 string o2;

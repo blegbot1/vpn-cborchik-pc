@@ -106,7 +106,7 @@ namespace Cborchik
             o.Decoys = Clamp(Store.GetInt("warp_decoys", 5), 2, 5);
             o.Jitter = Clamp(Store.GetInt("warp_jitter", 20), 0, 100);
             o.MtuAuto = Store.Get("warp_mtuauto", "0") == "1";
-            o.RotateHost = Store.Get("warp_rhost", "0") == "1";
+            o.RotateHost = Store.Get("warp_rhost", "1") == "1";
             o.Aggressive = Store.Get("warp_aggr", "0") == "1";
             o.ShuffleDecoys = Store.Get("warp_shuf", "1") == "1";
             o.RandomSni = Store.Get("warp_sni", "1") == "1";
