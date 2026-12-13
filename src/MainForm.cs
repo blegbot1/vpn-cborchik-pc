@@ -341,6 +341,7 @@ namespace Cborchik
             at.Start();
             // пинг узлов сразу при старте: к моменту, когда пользователь тянется
             // к кнопке, лучший узел уже выбран, а не через 10 секунд после клика
+            EnsureCountryProfiles();
             PingAll();
             AutoUpdate(false);
             RefreshSelCache();
@@ -1365,6 +1366,25 @@ namespace Cborchik
             t.Start();
         }
 
+        /// <summary>первый запуск у человека с гитхаба: сразу создаём 30 стран,
+        /// чтобы он не искал кнопку «ВСЕ СТРАНЫ». Один раз на установку.</summary>
+        private void EnsureCountryProfiles()
+        {
+            if (Store.Get("warp_auto_gen", "") == "1") return;
+            string[] files = Store.Configs();
+            for (int i = 0; i < files.Length; i++)
+            {
+                string n = Store.NameOf(files[i]);
+                if (n.StartsWith("warp-") && CountryNames.ContainsKey(n.Substring(5)))
+                {
+                    Store.Set("warp_auto_gen", "1");
+                    return;
+                }
+            }
+            Log.Write("первый запуск: создаю профили 30 стран WARP");
+            GenerateCountries();
+        }
+
         /// <summary>один ключ → профиль на каждую страну, как на телефоне:
         /// warp-de, warp-us, warp-gb ... тап по строке выбирает, подключение — круглой кнопкой.</summary>
         private void GenerateCountries()
@@ -1396,6 +1416,7 @@ namespace Cborchik
                         RefreshSelCache();
                         Toast("стран: " + made + " · пингую");
                         Log.Write("созданы профили стран: " + made);
+                        Store.Set("warp_auto_gen", "1");
                         PingAll();
                     });
                 }
