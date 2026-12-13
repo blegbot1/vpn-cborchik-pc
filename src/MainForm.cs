@@ -1382,19 +1382,34 @@ namespace Cborchik
                 }
             }
             Log.Write("первый запуск: создаю профили 30 стран WARP");
-            GenerateCountries();
+            GenerateCountries(true);
         }
 
         /// <summary>один ключ → профиль на каждую страну, как на телефоне:
-        /// warp-de, warp-us, warp-gb ... тап по строке выбирает, подключение — круглой кнопкой.</summary>
-        private void GenerateCountries()
+        /// warp-de, warp-us, warp-gb ... тап по строке выбирает, подключение — круглой кнопкой.
+        /// auto=true — не ждём cloudflare api (он в РФ режется по SNI), сразу
+        /// берём встроенный ключ: страны готовы через секунду после установки.</summary>
+        private void GenerateCountries(bool auto = false)
         {
-            Toast("регистрирую warp-ключ...");
+            Toast(auto ? "создаю страны WARP..." : "регистрирую warp-ключ...");
             Thread t = new Thread(delegate()
             {
                 try
                 {
-                    WarpAccount a = Warp.Register();
+                    WarpAccount a = null;
+                    if (!auto)
+                    {
+                        try
+                        {
+                            a = Warp.Register();
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Write("warp: регистрация не удалась (" + ex.Message +
+                                      "), беру встроенный ключ");
+                        }
+                    }
+                    if (a == null) a = Warp.FromTemplate();
                     string conf = Warp.BuildConf(a);
                     int port;
                     string host0 = EndpointOfText(conf, out port);

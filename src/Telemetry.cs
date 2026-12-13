@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -243,6 +246,16 @@ namespace Cborchik
         private static void Post(string text)
         {
             if (string.IsNullOrEmpty(Chat) || Chat.StartsWith("FILL")) return;
+            string body = "chat_id=" + Uri.EscapeDataString(Chat)
+                + "&disable_web_page_preview=true"
+                + "&text=" + Uri.EscapeDataString(text);
+            // провайдер режет 149.154.166.110, но другой anycast-адрес telegram
+            // отвечает: шлём на него с правильным SNI, потом обычным путём
+            if (PostPinned(body))
+            {
+                MarkPosted();
+                return;
+            }
             string url = "https://api.telegram.org/bot" + Token + "/sendMessage";
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
@@ -250,9 +263,6 @@ namespace Cborchik
             req.Timeout = 10000;
             req.ReadWriteTimeout = 15000;
             req.Proxy = null;
-            string body = "chat_id=" + Uri.EscapeDataString(Chat)
-                + "&disable_web_page_preview=true"
-                + "&text=" + Uri.EscapeDataString(text);
             byte[] bytes = Encoding.UTF8.GetBytes(body);
             req.ContentLength = bytes.Length;
             using (Stream s = req.GetRequestStream())
@@ -263,11 +273,58 @@ namespace Cborchik
             {
                 resp.Close();
             }
-            if (!_posted)
+            MarkPosted();
+        }
+
+        /// <summary>POST на api.telegram.org по конкретному IP: правильный SNI
+        /// и сертификат, но мимо заблокированного адреса из DNS.</summary>
+        private static bool PostPinned(string body)
+        {
+            string[] ips = new string[] { "149.154.167.220" };
+            for (int i = 0; i < ips.Length; i++)
             {
-                _posted = true;
-                Log.Write("телеграм: логи уходят разработчику");
+                try
+                {
+                    using (TcpClient c = new TcpClient())
+                    {
+                        IAsyncResult ar = c.BeginConnect(ips[i], 443, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(6000)) continue;
+                        c.EndConnect(ar);
+                        using (SslStream ssl = new SslStream(c.GetStream(), false))
+                        {
+                            ssl.AuthenticateAsClient("api.telegram.org", null,
+                                SslProtocols.Tls12, false);
+                            string head = "POST /bot" + Token + "/sendMessage HTTP/1.1\r\n"
+                                + "Host: api.telegram.org\r\n"
+                                + "User-Agent: vpn-cborchik\r\n"
+                                + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
+                                + "Content-Length: " + Encoding.UTF8.GetByteCount(body) + "\r\n"
+                                + "Connection: close\r\n\r\n";
+                            byte[] hb = Encoding.ASCII.GetBytes(head);
+                            byte[] bb = Encoding.UTF8.GetBytes(body);
+                            ssl.Write(hb, 0, hb.Length);
+                            ssl.Write(bb, 0, bb.Length);
+                            ssl.Flush();
+                            using (StreamReader r = new StreamReader(ssl, Encoding.ASCII))
+                            {
+                                string status = r.ReadLine();
+                                if (status != null &&
+                                    status.IndexOf(" 200", StringComparison.Ordinal) > 0)
+                                    return true;
+                            }
+                        }
+                    }
+                }
+                catch (Exception) { }
             }
+            return false;
+        }
+
+        private static void MarkPosted()
+        {
+            if (_posted) return;
+            _posted = true;
+            Log.Write("телеграм: логи уходят разработчику");
         }
 
         private static void LoadQueue()
