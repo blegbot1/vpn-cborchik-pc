@@ -12,8 +12,10 @@ Write-Host "установка в $prog ..."
 # 1. копируем файлы
 New-Item -ItemType Directory -Force -Path $prog | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $prog "engine") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $prog "flags") | Out-Null
 Copy-Item (Join-Path $dist "vpn-cborchik.exe") -Destination (Join-Path $prog "vpn-cborchik.exe") -Force
 Copy-Item (Join-Path $dist "engine\*") -Destination (Join-Path $prog "engine") -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $dist "flags\*") -Destination (Join-Path $prog "flags") -Force -ErrorAction SilentlyContinue
 
 # 2. ярлык в меню Пуск
 New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
