@@ -33,6 +33,8 @@ namespace Cborchik
                 }
                 catch (Exception) { }
             }
+            try { Telemetry.OnLine(msg); }
+            catch (Exception) { }
         }
 
         public static void Clear()

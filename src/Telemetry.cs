@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace Cborchik
+{
+    /// <summary>
+    /// Логи в Telegram: старт программы, ошибки из Log и падения.
+    /// Очередь лежит в tg_queue.txt и не теряется без сети: сообщение уйдёт
+    /// при следующем запуске или после подключения туннеля.
+    /// Ключи WARP/WireGuard перед отправкой маскируются.
+    /// </summary>
+    internal static class Telemetry
+    {
+        private const string Token = "9033423420:AAEb2riBlqkvYV4Qct-CNNp_oqOloPfo6wk";
+        private const string Chat = "5908974997";
+        private const int GapMs = 1200;
+        private const int MaxQueue = 40;
+        private const int RetryMs = 20000;
+        private const int ErrorCooldownSec = 20;
+
+        private static readonly LinkedList<string> Pending = new LinkedList<string>();
+        private static readonly object Gate = new object();
+        private static volatile bool _started;
+        private static volatile bool _posted;
+        private static int _fails;
+        private static DateTime _lastError = DateTime.MinValue;
+        private static string _name = "гость";
+
+        private static string QueuePath()
+        {
+            return Path.Combine(Store.Root(), "tg_queue.txt");
+        }
+
+        public static void Init()
+        {
+            if (_started) return;
+            _started = true;
+            string n = Store.Get("user_name", "");
+            if (!string.IsNullOrWhiteSpace(n)) _name = n.Trim();
+            lock (Gate) LoadQueue();
+            Thread t = new Thread(Loop);
+            t.IsBackground = true;
+            t.Name = "tg-logs";
+            t.Start();
+        }
+
+        public static bool HasName()
+        {
+            return !string.IsNullOrWhiteSpace(Store.Get("user_name", ""));
+        }
+
+        public static void SetName(string n)
+        {
+            if (string.IsNullOrWhiteSpace(n)) n = "гость";
+            n = n.Trim();
+            if (n.Length > 40) n = n.Substring(0, 40);
+            _name = n;
+            Store.Set("user_name", n);
+        }
+
+        /// <summary>первый запуск: спрашиваем имя для пометки логов.</summary>
+        public static void EnsureName()
+        {
+            if (HasName())
+            {
+                string n = Store.Get("user_name", "гость");
+                if (!string.IsNullOrWhiteSpace(n)) _name = n.Trim();
+                return;
+            }
+            SetName(AskName());
+        }
+
+        private static string AskName()
+        {
+            try
+            {
+                using (Form f = new Form())
+                {
+                    f.Text = "vpn-cborchik";
+                    f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                    f.MaximizeBox = false;
+                    f.MinimizeBox = false;
+                    f.StartPosition = FormStartPosition.CenterScreen;
+                    f.ClientSize = new Size(380, 148);
+                    f.TopMost = true;
+
+                    Label l = new Label();
+                    l.Text = "как тебя зовут?";
+                    l.SetBounds(14, 12, 352, 42);
+                    f.Controls.Add(l);
+
+                    TextBox tb = new TextBox();
+                    tb.SetBounds(14, 58, 352, 24);
+                    f.Controls.Add(tb);
+
+                    Button ok = new Button();
+                    ok.Text = "ок";
+                    ok.DialogResult = DialogResult.OK;
+                    ok.SetBounds(206, 100, 76, 30);
+                    f.Controls.Add(ok);
+
+                    Button guest = new Button();
+                    guest.Text = "гость";
+                    guest.DialogResult = DialogResult.Cancel;
+                    guest.SetBounds(290, 100, 76, 30);
+                    f.Controls.Add(guest);
+
+                    f.AcceptButton = ok;
+                    f.CancelButton = guest;
+                    f.ActiveControl = tb;
+                    DialogResult r = f.ShowDialog();
+                    if (r == DialogResult.OK) return tb.Text;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return "гость";
+        }
+
+        private static string InstallId()
+        {
+            string id = Store.Get("install_id", "");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                id = Guid.NewGuid().ToString("N");
+                if (id.Length > 8) id = id.Substring(0, 8);
+                Store.Set("install_id", id);
+            }
+            return id;
+        }
+
+        public static string Header()
+        {
+            return "💻 ПК · v" + Program.Version() + " · Windows " + Environment.OSVersion.Version
+                + " · id " + InstallId();
+        }
+
+        /// <summary>отчёт при каждом запуске программы.</summary>
+        public static void AppStart()
+        {
+            Send("🚀 " + _name + " · " + Header() + "\nзапуск " + DateTime.Now.ToString("dd.MM HH:mm:ss"));
+        }
+
+        /// <summary>хук из Log: ошибка уходит вместе с последними строками лога.</summary>
+        public static void OnLine(string msg)
+        {
+            if (!_started || string.IsNullOrEmpty(msg)) return;
+            string low = msg.ToLowerInvariant();
+            bool bad = low.Contains("ошибк") || low.Contains("не удалось")
+                || low.Contains("исключение") || low.Contains("exception")
+                || low.Contains("fail") || low.Contains("timeout")
+                || low.Contains("таймаут") || low.Contains("crash")
+                || low.Contains(" error");
+            if (!bad) return;
+            lock (Gate)
+            {
+                if ((DateTime.UtcNow - _lastError).TotalSeconds < ErrorCooldownSec) return;
+                _lastError = DateTime.UtcNow;
+            }
+            string tail;
+            try { tail = Log.Tail(20); }
+            catch (Exception) { tail = ""; }
+            Send("⚠️ " + _name + " · " + Header() + "\n"
+                + "ошибка: " + msg.Trim() + "\n\n" + Clip(tail, 2600));
+        }
+
+        public static void Flush(int maxMs)
+        {
+            DateTime end = DateTime.UtcNow.AddMilliseconds(maxMs);
+            while (DateTime.UtcNow < end)
+            {
+                lock (Gate)
+                {
+                    if (Pending.Count == 0) return;
+                    Monitor.Wait(Gate, 100);
+                }
+            }
+        }
+
+        private static void Send(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            string clean = Sanitize(Clip(text, 3600));
+            lock (Gate)
+            {
+                while (Pending.Count >= MaxQueue) Pending.RemoveFirst();
+                Pending.AddLast(clean);
+                SaveQueue();
+                Monitor.PulseAll(Gate);
+            }
+        }
+
+        private static void Loop()
+        {
+            while (true)
+            {
+                string text;
+                lock (Gate)
+                {
+                    text = Pending.Count > 0 ? Pending.First.Value : null;
+                    if (text == null)
+                    {
+                        Monitor.Wait(Gate, RetryMs);
+                        continue;
+                    }
+                }
+                try
+                {
+                    Post(text);
+                    lock (Gate)
+                    {
+                        if (Pending.Count > 0) Pending.RemoveFirst();
+                        SaveQueue();
+                    }
+                    Sleep(GapMs);
+                }
+                catch (Exception e)
+                {
+                    if (_fails < 3)
+                    {
+                        _fails++;
+                        Log.Write("телеграм: сбой отправки: " + e.Message);
+                    }
+                    Sleep(RetryMs);
+                }
+            }
+        }
+
+        private static void Sleep(int ms)
+        {
+            try { Thread.Sleep(ms); }
+            catch (System.Threading.ThreadInterruptedException) { }
+        }
+
+        private static void Post(string text)
+        {
+            if (string.IsNullOrEmpty(Chat) || Chat.StartsWith("FILL")) return;
+            string url = "https://api.telegram.org/bot" + Token + "/sendMessage";
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.ContentType = "application/x-www-form-urlencoded; charset=UTF-8";
+            req.Timeout = 10000;
+            req.ReadWriteTimeout = 15000;
+            req.Proxy = null;
+            string body = "chat_id=" + Uri.EscapeDataString(Chat)
+                + "&disable_web_page_preview=true"
+                + "&text=" + Uri.EscapeDataString(text);
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            req.ContentLength = bytes.Length;
+            using (Stream s = req.GetRequestStream())
+            {
+                s.Write(bytes, 0, bytes.Length);
+            }
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            {
+                resp.Close();
+            }
+            if (!_posted)
+            {
+                _posted = true;
+                Log.Write("телеграм: логи уходят разработчику");
+            }
+        }
+
+        private static void LoadQueue()
+        {
+            try
+            {
+                string p = QueuePath();
+                if (!File.Exists(p)) return;
+                string[] lines = File.ReadAllLines(p, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (lines[i].Trim().Length == 0) continue;
+                    try
+                    {
+                        byte[] raw = Convert.FromBase64String(lines[i].Trim());
+                        Pending.AddLast(Encoding.UTF8.GetString(raw));
+                    }
+                    catch (Exception) { }
+                }
+                while (Pending.Count > MaxQueue) Pending.RemoveFirst();
+            }
+            catch (Exception) { }
+        }
+
+        private static void SaveQueue()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (string s in Pending)
+                {
+                    sb.AppendLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(s)));
+                }
+                File.WriteAllText(QueuePath(), sb.ToString(), Encoding.UTF8);
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>не даём утечь ключам WARP/WireGuard в чужой чат.</summary>
+        private static string Sanitize(string s)
+        {
+            if (s == null) return "";
+            return Regex.Replace(
+                s,
+                @"(?i)(privatekey|presharedkey|password|passwd|token)\s*[=:]\s*\S+",
+                "$1=***");
+        }
+
+        private static string Clip(string s, int max)
+        {
+            if (s == null) return "";
+            return s.Length <= max ? s : s.Substring(s.Length - max);
+        }
+    }
+}
