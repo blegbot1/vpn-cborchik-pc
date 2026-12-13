@@ -24,4 +24,9 @@ if ($LASTEXITCODE -ne 0) { throw "сборка упала: $LASTEXITCODE" }
 
 try { Copy-Item (Join-Path $root "engine\*") -Destination (Join-Path $dist "engine") -Force -ErrorAction Stop }
 catch { Write-Host "engine занят запущенной службой, копирование пропущено" }
+
+# флаги стран для WARP-сетки и списка серверов
+New-Item -ItemType Directory -Force -Path (Join-Path $dist "flags") | Out-Null
+Copy-Item (Join-Path $root "flags\*.png") -Destination (Join-Path $dist "flags") -Force
+
 Write-Host "готово: $dist\vpn-cborchik.exe"
