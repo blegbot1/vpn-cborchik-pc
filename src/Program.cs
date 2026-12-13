@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.10";
+            return "1.11";
         }
 
         [STAThread]
@@ -74,6 +74,9 @@ namespace Cborchik
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                Telemetry.Init();
+                Telemetry.EnsureName();
+                Telemetry.AppStart();
                 // без этого любое исключение в отрисовке/колбэке молча роняло окно,
                 // а поднятый туннель оставался с маршрутом 0.0.0.0/0 — «нет интернета»
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -84,6 +87,7 @@ namespace Cborchik
                 AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
                 {
                     Log.Write("фатальное исключение: " + e.ExceptionObject);
+                    Telemetry.Flush(2500);
                 };
                 Store.EnsureSeedConfig();
                 Application.Run(new MainForm());
