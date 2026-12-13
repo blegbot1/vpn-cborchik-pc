@@ -431,6 +431,13 @@ namespace Cborchik
 
         public static WarpAccount Register()
         {
+            return Register(3, 12000);
+        }
+
+        public static WarpAccount Register(int attempts, int timeoutMs)
+        {
+            if (attempts < 1) attempts = 1;
+            if (timeoutMs < 2000) timeoutMs = 2000;
             byte[] priv = new byte[32];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(priv);
             byte[] pub = X25519(priv, BasePoint());
@@ -449,13 +456,13 @@ namespace Cborchik
             // регистрация у cloudflare периодически отваливается по таймауту
             // (в логе: «Время ожидания операции истекло»), поэтому 3 попытки
             // с коротким лимитом вместо одной на 25 секунд
-            for (int attempt = 0; attempt < 3 && string.IsNullOrEmpty(resp); attempt++)
+            for (int attempt = 0; attempt < attempts && string.IsNullOrEmpty(resp); attempt++)
             {
                 try
                 {
                     using (WebClientEx wc = new WebClientEx())
                     {
-                        wc.TimeoutMs = 12000;
+                        wc.TimeoutMs = timeoutMs;
                         wc.Headers["User-Agent"] = "okhttp/3.12.1";
                         wc.Headers["CF-Client-Version"] = "a-6.30-3596";
                         wc.Headers["Content-Type"] = "application/json";
@@ -467,8 +474,8 @@ namespace Cborchik
                 {
                     last = ex;
                     resp = null;
-                    Log.Write("warp: регистрация " + (attempt + 1) + "/3 не удалась: " + ex.Message);
-                    if (attempt < 2) System.Threading.Thread.Sleep(400 + RN(0, 900));
+                    Log.Write("warp: регистрация " + (attempt + 1) + "/" + attempts + " не удалась: " + ex.Message);
+                    if (attempt < attempts - 1) System.Threading.Thread.Sleep(400 + RN(0, 900));
                 }
             }
             if (string.IsNullOrEmpty(resp))
@@ -506,6 +513,43 @@ namespace Cborchik
 
             if (a.PublicKey.Length == 0) throw new Exception("в ответе нет публичного ключа пира");
             if (a.V4.Length == 0) throw new Exception("в ответе нет адреса");
+            return a;
+        }
+
+        /// <summary>аккаунт из встроенного default_warp.conf: cloudflare api
+        /// заблокирован (DPI/SNI) — страны всё равно собираются на seed-ключе,
+        /// человеку не нужно ждать сеть и нажимать кнопки.</summary>
+        public static WarpAccount FromTemplate()
+        {
+            string tpl = Store.DefaultConfText();
+            if (tpl == null) throw new Exception("нет встроенного шаблона конфига");
+            WarpAccount a = new WarpAccount();
+            string addr = "";
+            string[] lines = tpl.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = t.Substring(0, eq).Trim();
+                string v = t.Substring(eq + 1).Trim();
+                if (k.Equals("PrivateKey", StringComparison.OrdinalIgnoreCase)) a.PrivateKey = v;
+                else if (k.Equals("PublicKey", StringComparison.OrdinalIgnoreCase)) a.PublicKey = v;
+                else if (k.Equals("Address", StringComparison.OrdinalIgnoreCase)) addr = v;
+            }
+            string[] parts = addr.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim();
+                int slash = p.IndexOf('/');
+                if (slash > 0) p = p.Substring(0, slash);
+                if (p.Length == 0) continue;
+                if (p.IndexOf(':') >= 0) a.V6 = p;
+                else if (a.V4 == null) a.V4 = p;
+            }
+            if (string.IsNullOrEmpty(a.PrivateKey) || string.IsNullOrEmpty(a.PublicKey) ||
+                string.IsNullOrEmpty(a.V4))
+                throw new Exception("во встроенном конфиге нет ключей");
             return a;
         }
 
