@@ -269,7 +269,7 @@ namespace Cborchik
             fFooter = new Font("Consolas", 8.25f, FontStyle.Bold);
             fRow = new Font("Consolas", 9f, FontStyle.Bold);
 
-            _icon = MakeIcon();
+            _icon = LoadIcon();
             Icon = _icon;
 
             _canvas = new Canvas(this);
@@ -348,23 +348,21 @@ namespace Cborchik
             RefreshSelCache();
         }
 
-        private Icon MakeIcon()
+        /// <summary>Иконку берём из exe (app.ico встроен при сборке), чтобы
+        /// ярлык, окно и трей выглядели одинаково. Второй вариант — на случай
+        /// запуска без ресурса (selftest из исходников).</summary>
+        private Icon LoadIcon()
         {
-            Bitmap bmp = new Bitmap(32, 32);
-            using (Graphics g = Graphics.FromImage(bmp))
+            try
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using (SolidBrush b = new SolidBrush(C.BgBottom)) g.FillEllipse(b, 0, 0, 31, 31);
-                using (Pen p = new Pen(C.Neon, 3f)) g.DrawEllipse(p, 2, 2, 27, 27);
-                using (Pen p = new Pen(C.Neon, 2f)) g.DrawArc(p, 8, 8, 15, 15, -60, 300);
+                Icon i = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (i != null) return i;
             }
-            IntPtr h = bmp.GetHicon();
-            bmp.Dispose();
-            return Icon.FromHandle(h);
+            catch (Exception) { }
+            return SystemIcons.Application;
         }
 
-        /// <summary>Ярлыки в меню Пуск/на рабочем столе всегда указывают на текущий exe.
+        /// <summary>Ярлыки в меню Пуск и на рабочем столе всегда указывают на текущий exe.
         /// Раньше установка оставляла ярлык на C:\Program Files\..., а после переноса/удаления
         /// он вёл в пустоту и юзер запускал старую копию из загрузок — отсюда «есть обновление,
         /// но версия та же».</summary>
@@ -378,8 +376,7 @@ namespace Cborchik
                 Directory.CreateDirectory(menu);
                 MakeLnk(Path.Combine(menu, "vpn-cborchik.lnk"), exe, work);
                 string desk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "vpn-cborchik.lnk");
-                // рабочий стол не навязываем: правим ярлык только если он уже был
-                if (File.Exists(desk)) MakeLnk(desk, exe, work);
+                MakeLnk(desk, exe, work);
             }
             catch (Exception ex) { Log.Write("ярлык: " + ex.Message); }
         }

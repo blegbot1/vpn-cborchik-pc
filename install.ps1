@@ -33,6 +33,7 @@ $sc2 = $wsh.CreateShortcut(Join-Path $desktop "vpn-cborchik.lnk")
 $sc2.TargetPath = Join-Path $prog "vpn-cborchik.exe"
 $sc2.WorkingDirectory = $prog
 $sc2.Description = "vpn-cborchik — WARP/WireGuard VPN клиент"
+$sc2.IconLocation = Join-Path $prog "vpn-cborchik.exe"
 $sc2.Save()
 
 Write-Host "установка завершена: $prog\vpn-cborchik.exe"
