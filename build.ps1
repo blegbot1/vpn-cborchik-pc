@@ -12,6 +12,7 @@ $src = Get-ChildItem (Join-Path $root "src") -Filter *.cs | ForEach-Object { $_.
 
 $cscArgs = @(
     "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+    "/win32icon:$root\app.ico",
     "/out:$dist\vpn-cborchik.exe",
     "/resource:$root\default_warp.conf,default_warp.conf",
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll",
