@@ -14,17 +14,29 @@ namespace Cborchik
         public string Tag = "";
         public string Url = "";
         public string AssetName = "";
+        /// <summary>sha256:&lt;hex&gt; из GitHub API (поле asset.digest), если есть.</summary>
+        public string Digest = "";
     }
 
     internal static class Updater
     {
         public const string Repo = "blegbot1/vpn-cborchik-pc";
+        /// <summary>путь репозитория обновлений внутри github.com (lowercase)</summary>
+        private const string RepoKey = "blegbot1/vpn-cborchik-pc/";
+        /// <summary>верхняя граница JSON-ответа GitHub API</summary>
+        private const long MaxApiBytes = 4L * 1024 * 1024;
+        /// <summary>верхняя граница размера архива обновления</summary>
+        private const long MaxZipBytes = 100L * 1024 * 1024;
 
         public static UpdateInfo Latest()
         {
             string json;
             using (WebClientEx wc = new WebClientEx())
             {
+                // API GitHub - облачный адрес, редиректы не ожидаются: не даём
+                // увести запрос (и заголовки) на чужой/локальный хост
+                wc.AllowRedirects = false;
+                wc.MaxResponseBytes = (int)MaxApiBytes;
                 wc.Headers["User-Agent"] = "vpn-cborchik";
                 wc.Headers["Accept"] = "application/vnd.github+json";
                 json = wc.GetText("https://api.github.com/repos/" + Repo + "/releases/latest");
@@ -56,11 +68,13 @@ namespace Cborchik
                     {
                         // качаем только ассет этого репозитория по https: API GitHub
                         // не должен увести загрузчик на посторонний хост
-                        string prefix = "https://github.com/" + Repo + "/releases/download/";
-                        if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!IsRepoDownload(url)) continue;
                         if (name.IndexOfAny(new char[] { '/', '\\', '\r', '\n' }) >= 0) continue;
                         info.AssetName = name;
                         info.Url = url;
+                        object dObj;
+                        info.Digest = a.TryGetValue("digest", out dObj) && dObj != null
+                            ? Convert.ToString(dObj) : "";
                         break;
                     }
                 }
@@ -108,9 +122,7 @@ namespace Cborchik
 
         public static string Download(UpdateInfo info)
         {
-            string prefix = "https://github.com/" + Repo + "/releases/download/";
-            if (info == null || string.IsNullOrEmpty(info.Url)
-                || !info.Url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            if (info == null || string.IsNullOrEmpty(info.Url) || !IsRepoDownload(info.Url))
                 throw new Exception("подозрительная ссылка на обновление");
             string dir = Path.Combine(Path.GetTempPath(), "vpn-cborchik-upd");
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
@@ -119,12 +131,88 @@ namespace Cborchik
             using (WebClientEx wc = new WebClientEx())
             {
                 wc.Headers["User-Agent"] = "vpn-cborchik";
-                wc.DownloadFile(info.Url, zip);
+                // архив обновления ~4 МБ; 100 МБ - потолок от подмены ответа.
+                // Redirect на github.com->objects.githubusercontent.com разрешён
+                // только если конечный хост остался на инфраструктуре GitHub.
+                wc.AllowedRedirect = delegate(Uri from, Uri to)
+                {
+                    if (to == null || !string.Equals(to.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+                    string th = to.Host.ToLowerInvariant();
+                    return th == "github.com" || th.EndsWith(".github.com")
+                        || th == "githubusercontent.com" || th.EndsWith(".githubusercontent.com");
+                };
+                wc.DownloadToFile(info.Url, zip, MaxZipBytes);
             }
             long len = new FileInfo(zip).Length;
             if (len <= 0) throw new Exception("скачался пустой архив обновления");
-            Log.Write("обновление скачано: " + zip + " (" + len + " байт)");
+            // сверяем sha256 с digest из GitHub API: подмена ассета/ответа API
+            // не пройдёт, даже если TLS где-то вскрыли
+            string want = NormalizeDigest(info.Digest);
+            if (want.Length > 0)
+            {
+                string got = Sha256File(zip);
+                if (!string.Equals(want, got, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(zip); } catch (Exception) { }
+                    throw new Exception("sha256 архива обновления не совпал с релизом");
+                }
+            }
+            else
+            {
+                Log.Write("обновление: в ответе GitHub нет digest, хэш не сверен");
+            }
+            Log.Write("обновление скачано: " + zip + " (" + len + " байт)"
+                + (want.Length > 0 ? ", sha256 ok" : ""));
             return zip;
+        }
+
+        /// <summary>ссылка на ассет именно нашего репозитория: https, без userinfo,
+        /// без порта и query, путь строго /blegbot1/vpn-cborchik-pc/releases/download/...</summary>
+        private static bool IsRepoDownload(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            Uri u;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+            if (!string.Equals(u.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(u.UserInfo)) return false;
+            if (!u.IsDefaultPort) return false;
+            if (!string.Equals(u.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(u.Query) || !string.IsNullOrEmpty(u.Fragment)) return false;
+            string path = u.AbsolutePath.ToLowerInvariant();
+            if (!path.StartsWith("/" + RepoKey + "releases/download/", StringComparison.Ordinal)) return false;
+            // в пути не должно быть %2e%2e / .. после декодирования
+            string decoded = Uri.UnescapeDataString(u.AbsolutePath);
+            if (decoded.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
+            return true;
+        }
+
+        /// <summary>"sha256:&lt;hex&gt;" -&gt; "&lt;hex&gt;"; иное/пустое -&gt; "".</summary>
+        private static string NormalizeDigest(string digest)
+        {
+            if (string.IsNullOrEmpty(digest)) return "";
+            string d = digest.Trim();
+            if (!d.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) return "";
+            string hex = d.Substring(7).Trim();
+            if (hex.Length != 64) return "";
+            for (int i = 0; i < hex.Length; i++)
+            {
+                char c = hex[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return "";
+            }
+            return hex;
+        }
+
+        private static string Sha256File(string path)
+        {
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            using (FileStream fs = File.OpenRead(path))
+            {
+                byte[] h = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(h.Length * 2);
+                for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                return sb.ToString();
+            }
         }
 
         public static void ApplyAndRestart(string zipPath)

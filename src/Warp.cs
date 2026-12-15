@@ -749,25 +749,40 @@ namespace Cborchik
 
             // состав обманок: под чужой протокол + чистый шум; число задаёт пользователь.
             // Ключи I1..In должны идти подряд — поэтому нумеруем по порядку.
-            // протокол-обманки идут первыми, чтобы попасть в окно I1..I5 (движок знает ровно пять слотов).
-            List<string> decoys = new List<string>();
-            if (o.FakeQuic) decoys.Add(QuicLikeInitial());
-            if (o.FakeTls) decoys.Add(TlsLikeHello(o.RandomSni));
-            if (o.FakeIke) decoys.Add(IkeLikeInit());
-            if (o.FakeStun) decoys.Add(StunLikeBind());
-            if (o.FakeDtls) decoys.Add(DtlsLikeHello());
-            if (o.FakeDns) decoys.Add(DnsLikeQuery());
-            if (o.FakeNtp) decoys.Add(NtpLikeQuery());
-            // антибан: порядок протоколов мешаем, иначе первой всегда летит одна и
-            // та же обманка — это и есть устойчивый фингерпринт для DPI
+            // amneziawg-go (send.go) шлёт ipackets[0..4] (I1..I5) ПЕРЕД Jc и самим
+            // handshake, поэтому I1 — первая датаграмма после паузы. Если I1 шум
+            // (<r>/<rc>/<rd>/<t>), первый байт случаен и с шансом 4/256 начинает-
+            // ся с типа WireGuard 0x01..0x04 — готовая сигнатура для DPI. Поэтому
+            // I1 — всегда протокольная обманка (QUIC/TLS/IKE/STUN/DTLS/DNS/NTP),
+            // а I2..In уже мешаются из остатка протокольных + шума.
+            List<string> proto = new List<string>();
+            if (o.FakeQuic) proto.Add(QuicLikeInitial());
+            if (o.FakeTls) proto.Add(TlsLikeHello(o.RandomSni));
+            if (o.FakeIke) proto.Add(IkeLikeInit());
+            if (o.FakeStun) proto.Add(StunLikeBind());
+            if (o.FakeDtls) proto.Add(DtlsLikeHello());
+            if (o.FakeDns) proto.Add(DnsLikeQuery());
+            if (o.FakeNtp) proto.Add(NtpLikeQuery());
+            List<string> noise = new List<string>();
             // шумовые обманки всегда в пуле: набор и порядок I1..I5 меняются
             // каждый коннект, а не повторяют один и тот же список протоколов
-            for (int i = 0; i < 5; i++) decoys.Add(NoiseDecoy());
+            for (int i = 0; i < 5; i++) noise.Add(NoiseDecoy());
+            List<string> decoys = new List<string>();
+            if (proto.Count > 0)
+            {
+                int p = RN(0, proto.Count);
+                decoys.Add(proto[p]);
+                proto.RemoveAt(p);
+            }
+            decoys.AddRange(proto);
+            decoys.AddRange(noise);
+            // антибан: порядок I2..In мешаем, иначе первая всегда одна и та же
+            // последовательность протоколов — устойчивый фингерпринт для DPI
             if (o.ShuffleDecoys)
             {
-                for (int i = decoys.Count - 1; i > 0; i--)
+                for (int i = decoys.Count - 1; i > 1; i--)
                 {
-                    int j = RN(0, i + 1);
+                    int j = RN(1, i + 1);
                     string tmp = decoys[i];
                     decoys[i] = decoys[j];
                     decoys[j] = tmp;
@@ -938,6 +953,15 @@ namespace Cborchik
     internal sealed class WebClientEx : WebClient
     {
         public int TimeoutMs = 25000;
+        /// <summary>предел ответа API (Cloudflare/GitHub): без него подменённый
+        /// сервер/прокси может отдать гигабайты и свалить процесс по OOM.</summary>
+        public int MaxResponseBytes = 4 * 1024 * 1024;
+        /// <summary>false — редиректы запрещены (API GitHub редиректов не отдаёт).</summary>
+        public bool AllowRedirects = true;
+        /// <summary>проверка каждого прыжка редиректа: (from, to) -&gt; можно ли идти.
+        /// null — стандартное поведение WebRequest.</summary>
+        public Func<Uri, Uri, bool> AllowedRedirect;
+        private const int MaxRedirects = 5;
 
         protected override WebRequest GetWebRequest(Uri address)
         {
@@ -947,21 +971,169 @@ namespace Cborchik
             {
                 h.Timeout = TimeoutMs;
                 h.ReadWriteTimeout = TimeoutMs;
+                if (!AllowRedirects || AllowedRedirect != null) h.AllowAutoRedirect = false;
             }
             return r;
         }
 
+        /// <summary>POST с ручной проверкой редиректов: на 30x смотрим Location
+        /// и уходим только на https-хост из белого списка (AllowedRedirect).</summary>
         public string UploadJson(string url, string body)
         {
             byte[] raw = Encoding.UTF8.GetBytes(body);
-            byte[] res = UploadData(url, "POST", raw);
-            return Encoding.UTF8.GetString(res);
+            Uri cur = new Uri(url);
+            for (int hop = 0; ; hop++)
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(cur);
+                req.Method = "POST";
+                req.Timeout = TimeoutMs;
+                req.ReadWriteTimeout = TimeoutMs;
+                req.ContentLength = raw.Length;
+                req.AllowAutoRedirect = false;
+                CopyHeaders(req);
+                using (Stream s = req.GetRequestStream()) s.Write(raw, 0, raw.Length);
+                HttpWebResponse resp;
+                try { resp = (HttpWebResponse)req.GetResponse(); }
+                catch (WebException we)
+                {
+                    HttpWebResponse er = we.Response as HttpWebResponse;
+                    if (er == null || (int)er.StatusCode < 300 || (int)er.StatusCode >= 400 || AllowedRedirect == null) throw;
+                    string loc = er.Headers["Location"];
+                    er.Close();
+                    if (hop >= MaxRedirects) throw new WebException("слишком много редиректов");
+                    if (string.IsNullOrEmpty(loc)) throw new WebException("редирект без Location");
+                    Uri next;
+                    if (!Uri.TryCreate(cur, loc, out next)) throw new WebException("кривой Location");
+                    if (!AllowedRedirect(cur, next)) throw new WebException("редирект на недопустимый адрес: " + next.Host);
+                    if (next.Scheme != Uri.UriSchemeHttps) throw new WebException("редирект не на https");
+                    cur = next;
+                    continue;
+                }
+                using (resp)
+                using (Stream rs = resp.GetResponseStream())
+                {
+                    return Encoding.UTF8.GetString(ReadLimited(rs));
+                }
+            }
         }
 
         public string GetText(string url)
         {
-            byte[] res = DownloadData(url);
-            return Encoding.UTF8.GetString(res);
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = TimeoutMs;
+            req.ReadWriteTimeout = TimeoutMs;
+            req.AllowAutoRedirect = false;
+            CopyHeaders(req);
+            using (HttpWebResponse resp = FollowGet(req))
+            using (Stream rs = resp.GetResponseStream())
+            {
+                return Encoding.UTF8.GetString(ReadLimited(rs));
+            }
+        }
+
+        /// <summary>скачать файл потоково с лимитом размера (DownloadFile лимита не имеет).</summary>
+        public void DownloadToFile(string url, string path, long maxBytes)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = TimeoutMs;
+            req.ReadWriteTimeout = TimeoutMs;
+            req.AllowAutoRedirect = false;
+            CopyHeaders(req);
+            using (HttpWebResponse resp = FollowGet(req))
+            using (Stream rs = resp.GetResponseStream())
+            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                if (resp.ContentLength > maxBytes)
+                    throw new WebException("файл больше допустимого размера: " + resp.ContentLength);
+                byte[] buf = new byte[64 * 1024];
+                long total = 0;
+                int n;
+                while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    total += n;
+                    if (total > maxBytes) throw new WebException("файл больше допустимого размера");
+                    fs.Write(buf, 0, n);
+                }
+            }
+        }
+
+        /// <summary>GET с ручными редиректами: каждый прыжок проверяется
+        /// AllowedRedirect (схема/хост) или запрещается при AllowRedirects=false.</summary>
+        private HttpWebResponse FollowGet(HttpWebRequest req)
+        {
+            Uri cur = req.RequestUri;
+            for (int hop = 0; ; hop++)
+            {
+                HttpWebResponse resp;
+                bool gotResp = false;
+                try
+                {
+                    resp = (HttpWebResponse)req.GetResponse();
+                    gotResp = true;
+                }
+                catch (WebException we)
+                {
+                    HttpWebResponse er = we.Response as HttpWebResponse;
+                    if (er == null) throw;
+                    resp = er;
+                }
+                if (resp == null) throw new WebException("пустой ответ");
+                int sc = (int)resp.StatusCode;
+                bool redir = sc >= 300 && sc < 400;
+                if (!redir) return resp;
+                if (!AllowRedirects && AllowedRedirect == null)
+                {
+                    resp.Close();
+                    throw new WebException("редирект запрещён: " + sc);
+                }
+                string l = resp.Headers["Location"];
+                resp.Close();
+                if (hop >= MaxRedirects) throw new WebException("слишком много редиректов");
+                if (l == null || l.Length == 0) throw new WebException("редирект без Location");
+                Uri nx;
+                if (!Uri.TryCreate(cur, l, out nx)) throw new WebException("кривой Location");
+                if (AllowedRedirect != null && !AllowedRedirect(cur, nx))
+                    throw new WebException("редирект на недопустимый адрес: " + nx.Host);
+                if (nx.Scheme != Uri.UriSchemeHttps) throw new WebException("редирект не на https");
+                cur = nx;
+                req = (HttpWebRequest)WebRequest.Create(cur);
+                req.Method = "GET";
+                req.Timeout = TimeoutMs;
+                req.ReadWriteTimeout = TimeoutMs;
+                req.AllowAutoRedirect = false;
+                CopyHeaders(req);
+            }
+        }
+
+        private void CopyHeaders(HttpWebRequest req)
+        {
+            foreach (string k in Headers.AllKeys)
+            {
+                if (string.IsNullOrEmpty(k)) continue;
+                string v = Headers[k];
+                if (k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) req.ContentType = v;
+                else if (k.Equals("Accept", StringComparison.OrdinalIgnoreCase)) req.Accept = v;
+                else if (k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) req.UserAgent = v;
+                else req.Headers[k] = v;
+            }
+        }
+
+        private byte[] ReadLimited(Stream s)
+        {
+            using (System.IO.MemoryStream ms = new System.IO.MemoryStream())
+            {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + n > MaxResponseBytes)
+                        throw new WebException("ответ сервера больше " + (MaxResponseBytes / 1024) + " КБ");
+                    ms.Write(buf, 0, n);
+                }
+                return ms.ToArray();
+            }
         }
     }
 }
