@@ -1,4 +1,5 @@
 dist/
+tg.secret
 *.pdb
 *.user
 *.zip

@@ -21,8 +21,6 @@ namespace Cborchik
     /// </summary>
     internal static class Telemetry
     {
-        private const string Token = "REDACTED_OLD_TG_TOKEN";
-        private const string Chat = "5908974997";
         private const int GapMs = 1200;
         private const int MaxQueue = 40;
         private const int RetryMs = 20000;
@@ -32,6 +30,7 @@ namespace Cborchik
         private static readonly object Gate = new object();
         private static volatile bool _started;
         private static volatile bool _posted;
+        private static volatile bool _missingLogged;
         private static int _fails;
         private static DateTime _lastError = DateTime.MinValue;
         private static string _name = "гость";
@@ -44,6 +43,15 @@ namespace Cborchik
         public static void Init()
         {
             if (_started) return;
+            if (!Secrets.Available())
+            {
+                if (!_missingLogged)
+                {
+                    _missingLogged = true;
+                    Log.Write("телеграм: секрет не вшит — логи выключены");
+                }
+                return;
+            }
             _started = true;
             string n = Store.Get("user_name", "");
             if (!string.IsNullOrWhiteSpace(n)) _name = n.Trim();
@@ -190,7 +198,7 @@ namespace Cborchik
 
         private static void Send(string text)
         {
-            if (string.IsNullOrEmpty(text)) return;
+            if (!_started || string.IsNullOrEmpty(text)) return;
             string clean = Sanitize(Clip(text, 3600));
             lock (Gate)
             {
@@ -245,18 +253,20 @@ namespace Cborchik
 
         private static void Post(string text)
         {
-            if (string.IsNullOrEmpty(Chat) || Chat.StartsWith("FILL")) return;
-            string body = "chat_id=" + Uri.EscapeDataString(Chat)
+            string token = Secrets.Token();
+            string chat = Secrets.Chat();
+            if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(chat)) return;
+            string body = "chat_id=" + Uri.EscapeDataString(chat)
                 + "&disable_web_page_preview=true"
                 + "&text=" + Uri.EscapeDataString(text);
             // провайдер режет 149.154.166.110, но другой anycast-адрес telegram
             // отвечает: шлём на него с правильным SNI, потом обычным путём
-            if (PostPinned(body))
+            if (PostPinned(token, body))
             {
                 MarkPosted();
                 return;
             }
-            string url = "https://api.telegram.org/bot" + Token + "/sendMessage";
+            string url = "https://api.telegram.org/bot" + token + "/sendMessage";
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
             req.ContentType = "application/x-www-form-urlencoded; charset=UTF-8";
@@ -278,7 +288,7 @@ namespace Cborchik
 
         /// <summary>POST на api.telegram.org по конкретному IP: правильный SNI
         /// и сертификат, но мимо заблокированного адреса из DNS.</summary>
-        private static bool PostPinned(string body)
+        private static bool PostPinned(string token, string body)
         {
             string[] ips = new string[] { "149.154.167.220" };
             for (int i = 0; i < ips.Length; i++)
@@ -294,7 +304,7 @@ namespace Cborchik
                         {
                             ssl.AuthenticateAsClient("api.telegram.org", null,
                                 SslProtocols.Tls12, false);
-                            string head = "POST /bot" + Token + "/sendMessage HTTP/1.1\r\n"
+                            string head = "POST /bot" + token + "/sendMessage HTTP/1.1\r\n"
                                 + "Host: api.telegram.org\r\n"
                                 + "User-Agent: vpn-cborchik\r\n"
                                 + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
