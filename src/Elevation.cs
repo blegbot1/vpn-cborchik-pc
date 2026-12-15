@@ -41,15 +41,24 @@ namespace Cborchik
                 using (Process p = new Process())
                 {
                     p.StartInfo = psi;
+                    StringBuilder ob = new StringBuilder();
+                    StringBuilder eb = new StringBuilder();
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (ob) ob.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (eb) eb.AppendLine(e.Data); };
                     p.Start();
-                    string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                    // читаем пайпы асинхронно: иначе ReadToEnd съедает весь таймаут
+                    // и дедлочится, когда дочерний процесс забивает stderr
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
                     if (!p.WaitForExit(timeoutMs))
                     {
                         try { p.Kill(); } catch (Exception) { }
+                        try { p.WaitForExit(2000); } catch (Exception) { }
                         return "";
                     }
+                    p.WaitForExit();
                     code = p.ExitCode;
-                    return o;
+                    lock (ob) lock (eb) return ob.ToString() + eb.ToString();
                 }
             }
             catch (Exception ex) { return ex.Message; }

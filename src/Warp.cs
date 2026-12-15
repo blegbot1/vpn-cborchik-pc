@@ -748,7 +748,11 @@ namespace Cborchik
         {
             string h = string.IsNullOrEmpty(host) ? HostOf(conf) : host;
             if (string.IsNullOrEmpty(h)) return conf;
-            return SetKey(conf, "Endpoint", h + ":" + port.ToString(CultureInfo.InvariantCulture));
+            // IPv6-литерал в WireGuard-конфиге обязан быть в скобках: [::1]:2408
+            string hp = h.IndexOf(':') >= 0 && !(h.StartsWith("[") && h.EndsWith("]"))
+                ? "[" + h + "]:" + port.ToString(CultureInfo.InvariantCulture)
+                : h + ":" + port.ToString(CultureInfo.InvariantCulture);
+            return SetKey(conf, "Endpoint", hp);
         }
 
         /// <summary>Endpoint строкой как в конфиге: "162.159.192.1:2408".</summary>
