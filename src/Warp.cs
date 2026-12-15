@@ -113,32 +113,43 @@ namespace Cborchik
             return o;
         }
 
+        private static readonly RNGCryptoServiceProvider Rng = new RNGCryptoServiceProvider();
+        private static readonly object RngGate = new object();
+
         /// <summary>равномерное случайное [min, maxExclusive) из CSPRNG</summary>
         public static int RN(int min, int maxExclusive)
         {
             if (maxExclusive <= min) return min;
             uint span = (uint)(maxExclusive - min);
-            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            uint limit = uint.MaxValue - (uint.MaxValue % span);
+            byte[] b = new byte[4];
+            uint v;
+            lock (RngGate)
             {
-                byte[] b = new byte[4];
-                uint v;
                 do
                 {
-                    rng.GetBytes(b);
+                    Rng.GetBytes(b);
                     v = BitConverter.ToUInt32(b, 0);
                 }
-                while (v >= uint.MaxValue - (uint.MaxValue % span));
-                return min + (int)(v % span);
+                while (v >= limit);
             }
+            return min + (int)(v % span);
         }
 
         private static string Hex(int bytes)
         {
+            if (bytes <= 0) return "";
             byte[] b = new byte[bytes];
-            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
-            StringBuilder sb = new StringBuilder(bytes * 2);
-            for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
-            return sb.ToString();
+            lock (RngGate) Rng.GetBytes(b);
+            const string digits = "0123456789abcdef";
+            char[] c = new char[bytes * 2];
+            for (int i = 0; i < bytes; i++)
+            {
+                byte x = b[i];
+                c[i * 2] = digits[x >> 4];
+                c[i * 2 + 1] = digits[x & 15];
+            }
+            return new string(c);
         }
 
         /// <summary>QUIC Initial-подобный пакет: DPI видит чужой протокол, сервер молча игнорирует</summary>
@@ -161,24 +172,41 @@ namespace Cborchik
         private static readonly string[] SniPool = new string[]
         {
             "www.microsoft.com", "update.microsoft.com", "login.live.com",
+            "login.microsoftonline.com", "outlook.office365.com",
             "www.google.com", "fonts.gstatic.com", "www.bing.com",
+            "i.ytimg.com", "rr1---sn.googlevideo.com",
             "cdn.jsdelivr.net", "www.cloudflare.com", "cdn.cloudflare.net",
-            "www.apple.com", "ocsp.apple.com", "static.cloudflareinsights.com",
-            "www.amazon.com", "telemetry.mozilla.org", "cdnjs.cloudflare.com"
+            "static.cloudflareinsights.com", "cdnjs.cloudflare.com",
+            "www.apple.com", "ocsp.apple.com", "www.icloud.com", "updates.cdn-apple.com",
+            "www.amazon.com", "telemetry.mozilla.org",
+            "github.com", "api.github.com", "objects.githubusercontent.com",
+            "www.netflix.com", "www.instagram.com", "static.xx.fbcdn.net",
+            "graph.facebook.com", "www.whatsapp.com", "v.whatsapp.net",
+            "www.dropbox.com", "www.linkedin.com", "www.wikipedia.org",
+            "upload.wikimedia.org", "cdn.discordapp.com", "discord.com",
+            "steamcommunity.com", "store.steampowered.com",
+            "api.telegram.org", "t.me", "www.tiktok.com",
+            "www.speedtest.net", "yastatic.net", "mc.yandex.ru",
+            "www.ozon.ru", "cdn1.ozone.ru", "www.wildberries.ru"
+        };
+
+        private static readonly string[] CipherPool = new string[]
+        {
+            "1301", "1302", "1303", "c02b", "c02f", "c030", "cca8", "cca9", "009c", "002f"
         };
 
         /// <summary>TLS ClientHello: валидный record-заголовок. Если sni — внутри
         /// собирается настоящий ClientHello с расширением server_name и живым именем;
-        /// иначе — прежний «шумовой» вариант.</summary>
+        /// случайные session id, набор шифров и padding-расширение меняют размер
+        /// и байты каждого пакета; иначе — «шумовой» вариант.</summary>
         private static string TlsLikeHello(bool sni)
         {
             if (!sni)
             {
                 int bodyNo = RN(180, 400);
-                int recNo = bodyNo + 4;
                 StringBuilder s0 = new StringBuilder();
                 s0.Append("160301");
-                s0.Append((recNo & 0xFFFF).ToString("x4"));
+                s0.Append(((bodyNo + 4) & 0xFFFF).ToString("x4"));
                 s0.Append("01");
                 s0.Append((bodyNo & 0xFFFFFF).ToString("x6"));
                 s0.Append(Hex(bodyNo));
@@ -189,20 +217,28 @@ namespace Cborchik
             int nameLen = name.Length;
             int listLen = 1 + 2 + nameLen;              // name_type + name_len + имя
             int sniExtLen = 2 + listLen;                // server_name_list (с префиксом длины)
-            int extBlock = 4 + sniExtLen;               // extension: type(2) + len(2) + тело
-            // версия(2) + random(32) + sid_len(1) + ciphers(2+2) + comp(1+1) + ext_len(2) + exts
-            int hsLen = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extBlock;
+            int sniExtBlock = 4 + sniExtLen;            // extension: type(2) + len(2) + тело
+            int nCiphers = RN(1, 5);
+            int cipherBytes = 2 + nCiphers * 2;         // длина списка(2) + наборы
+            int sidLen = RN(0, 2) == 0 ? 0 : 32;
+            int padLen = RN(0, 2) == 0 ? 0 : RN(0, 260);
+            int padBlock = padLen > 0 ? 4 + padLen : 0; // padding ext: type(2)+len(2)+нули
+            int extBlock = sniExtBlock + padBlock;
+            // версия(2)+random(32)+sid_len(1)+sid+ciphers+comp(2)+ext_len(2)+exts
+            int hsLen = 2 + 32 + 1 + sidLen + cipherBytes + 2 + 2 + extBlock;
             int recLen = hsLen + 4;
 
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder(hsLen * 2 + 64);
             sb.Append("160301");
             sb.Append((recLen & 0xFFFF).ToString("x4"));
             sb.Append("01");
             sb.Append((hsLen & 0xFFFFFF).ToString("x6"));
             sb.Append("0303");                                  // версия клиента
             sb.Append(Hex(32));                                 // client random
-            sb.Append("00");                                    // session id: пусто
-            sb.Append("00021301");                              // cipher suites: TLS_AES_128_GCM_SHA256
+            sb.Append(sidLen.ToString("x2"));
+            if (sidLen > 0) sb.Append(Hex(sidLen));             // session id
+            sb.Append((nCiphers * 2).ToString("x4"));
+            for (int i = 0; i < nCiphers; i++) sb.Append(CipherPool[RN(0, CipherPool.Length)]);
             sb.Append("0100");                                  // compression: null
             sb.Append((extBlock & 0xFFFF).ToString("x4"));      // общая длина расширений
             sb.Append("0000");                                  // расширение server_name
@@ -211,19 +247,48 @@ namespace Cborchik
             sb.Append("00");                                    // name_type: host_name
             sb.Append((nameLen & 0xFFFF).ToString("x4"));
             for (int i = 0; i < name.Length; i++) sb.Append(name[i].ToString("x2"));
+            if (padLen > 0)
+            {
+                sb.Append("0015");                              // padding extension
+                sb.Append((padLen & 0xFFFF).ToString("x4"));
+                sb.Append('0', padLen * 2);
+            }
             return "<b 0x" + sb + ">";
         }
 
-        /// <summary>DNS-запрос: заголовок + случайное имя</summary>
+        private static string DnsLabel(int len)
+        {
+            const string alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+            StringBuilder sb = new StringBuilder(len);
+            sb.Append((char)('a' + RN(0, 26)));
+            for (int i = 1; i < len; i++) sb.Append(alphabet[RN(0, alphabet.Length)]);
+            return sb.ToString();
+        }
+
+        private static string AsciiHex(string s)
+        {
+            StringBuilder sb = new StringBuilder(s.Length * 2);
+            for (int i = 0; i < s.Length; i++) sb.Append(((int)s[i]).ToString("x2"));
+            return sb.ToString();
+        }
+
+        /// <summary>DNS-запрос: обычный (RD=1) или mDNS-подобный, имя из валидных LDH-символов</summary>
         private static string DnsLikeQuery()
         {
-            int n = RN(4, 14);
+            bool mdns = RN(0, 2) == 0;
+            string label = DnsLabel(RN(5, 14));
             StringBuilder sb = new StringBuilder();
             sb.Append(Hex(2));
-            sb.Append("0100");
+            sb.Append(mdns ? "0000" : "0100");
             sb.Append("0001000000000000");
-            sb.Append((n & 0x3F).ToString("x2"));
-            sb.Append(Hex(n));
+            sb.Append(label.Length.ToString("x2"));
+            sb.Append(AsciiHex(label));
+            if (mdns)
+            {
+                sb.Append("05");
+                sb.Append(AsciiHex("local"));
+            }
+            sb.Append("00");
             sb.Append("0000010001");
             return "<b 0x" + sb + ">";
         }
@@ -283,10 +348,25 @@ namespace Cborchik
         private static string NtpLikeQuery()
         {
             StringBuilder sb = new StringBuilder();
-            sb.Append("23");                       // LI=0, VN=4, Mode=3
+            sb.Append(RN(0, 2) == 0 ? "23" : "1b"); // NTPv4/NTPv3 client
             for (int i = 1; i < 40; i++) sb.Append("00");
             sb.Append(Hex(8));                     // transmit timestamp
             return "<b 0x" + sb + ">";
+        }
+
+        /// <summary>случайная шумовая обманка цепочкой тегов amneziawg v3
+        /// (b — байты, r — случайные байты, rc — буквы, rd — цифры, t — время)</summary>
+        private static string NoiseDecoy()
+        {
+            switch (RN(0, 6))
+            {
+                case 0: return "<r " + RN(12, 72).ToString(CultureInfo.InvariantCulture) + ">";
+                case 1: return "<b 0x" + Hex(RN(14, 48)) + "><r " + RN(4, 24).ToString(CultureInfo.InvariantCulture) + ">";
+                case 2: return "<rc " + RN(10, 36).ToString(CultureInfo.InvariantCulture) + "><rd " + RN(4, 12).ToString(CultureInfo.InvariantCulture) + ">";
+                case 3: return "<rd " + RN(8, 28).ToString(CultureInfo.InvariantCulture) + "><t><r " + RN(4, 20).ToString(CultureInfo.InvariantCulture) + ">";
+                case 4: return "<t><b 0x" + Hex(RN(10, 40)) + ">";
+                default: return "<rc " + RN(8, 24).ToString(CultureInfo.InvariantCulture) + "><b 0x" + Hex(RN(8, 32)) + "><t>";
+            }
         }
 
         public static string ApplyMask(string conf)
@@ -680,6 +760,9 @@ namespace Cborchik
             if (o.FakeNtp) decoys.Add(NtpLikeQuery());
             // антибан: порядок протоколов мешаем, иначе первой всегда летит одна и
             // та же обманка — это и есть устойчивый фингерпринт для DPI
+            // шумовые обманки всегда в пуле: набор и порядок I1..I5 меняются
+            // каждый коннект, а не повторяют один и тот же список протоколов
+            for (int i = 0; i < 5; i++) decoys.Add(NoiseDecoy());
             if (o.ShuffleDecoys)
             {
                 for (int i = decoys.Count - 1; i > 0; i--)
@@ -690,10 +773,10 @@ namespace Cborchik
                     decoys[j] = tmp;
                 }
             }
-            decoys.Add("<b 0x" + Hex(RN(12, 32)) + ">");
-            decoys.Add("<r " + RN(6, 28).ToString(CultureInfo.InvariantCulture) + ">");
             int max = decoys.Count < 5 ? decoys.Count : 5;   // AmneziaWG знает ровно I1..I5
-            int n = Clamp(o.Decoys, 2, max);
+            int n = o.Decoys + RN(-1, 2);
+            if (o.Aggressive && RN(0, 2) == 0) n++;
+            n = Clamp(n, 2, max);
             for (int i = 0; i < n; i++) mask.Add("I" + (i + 1) + " = " + decoys[i]);
 
             StringBuilder sb = new StringBuilder(conf.Length + 4096);
@@ -704,6 +787,7 @@ namespace Cborchik
                 string ln = lines[i];
                 string t = ln.Trim();
                 if (IsMaskKey(t)) continue;
+                if (IsKeepaliveKey(t)) { sb.AppendLine(JitterKeepalive(t)); continue; }
                 sb.AppendLine(ln);
                 if (!injected && t.StartsWith("[Interface]", StringComparison.OrdinalIgnoreCase))
                 {
@@ -717,6 +801,22 @@ namespace Cborchik
                 for (int k = 0; k < mask.Count; k++) sb.Insert("[Interface]\n".Length, mask[k] + "\n");
             }
             return sb.ToString();
+        }
+
+        private static bool IsKeepaliveKey(string trimmed)
+        {
+            int eq = trimmed.IndexOf('=');
+            if (eq <= 0) return false;
+            return trimmed.Substring(0, eq).Trim().Equals("PersistentKeepalive", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string JitterKeepalive(string trimmed)
+        {
+            int eq = trimmed.IndexOf('=');
+            int val;
+            if (eq > 0 && int.TryParse(trimmed.Substring(eq + 1).Trim(), out val) && val > 0)
+                return "PersistentKeepalive = " + Clamp(val + RN(-5, 6), 10, 3600).ToString(CultureInfo.InvariantCulture);
+            return trimmed;
         }
 
         /// <summary>base ± base*pct/100, зажатое в [lo, hi]</summary>
@@ -814,10 +914,22 @@ namespace Cborchik
             if (!string.IsNullOrEmpty(cur)) list.Add(cur);
             if (Opts().RotateHost && IsCloudflare(cur))
             {
+                List<string> rest = new List<string>();
                 for (int i = 0; i < WarpHosts.Anycast.Length; i++)
                 {
-                    if (!list.Contains(WarpHosts.Anycast[i])) list.Add(WarpHosts.Anycast[i]);
+                    if (!list.Contains(WarpHosts.Anycast[i]) && !rest.Contains(WarpHosts.Anycast[i]))
+                        rest.Add(WarpHosts.Anycast[i]);
                 }
+                // порядок anycast-хостов перемешиваем на каждый коннект: фиксированная
+                // последовательность перебора сама по себе фингерпринт
+                for (int i = rest.Count - 1; i > 0; i--)
+                {
+                    int j = RN(0, i + 1);
+                    string tmp = rest[i];
+                    rest[i] = rest[j];
+                    rest[j] = tmp;
+                }
+                list.AddRange(rest);
             }
             return list.ToArray();
         }
@@ -831,7 +943,11 @@ namespace Cborchik
         {
             WebRequest r = base.GetWebRequest(address);
             HttpWebRequest h = r as HttpWebRequest;
-            if (h != null) h.Timeout = TimeoutMs;
+            if (h != null)
+            {
+                h.Timeout = TimeoutMs;
+                h.ReadWriteTimeout = TimeoutMs;
+            }
             return r;
         }
 

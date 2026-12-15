@@ -84,10 +84,14 @@ namespace Cborchik
             lock (Gate)
             {
                 if (_set == null) Load();
+                string old;
+                if (_set.TryGetValue(key, out old) && old == val) return;
                 _set[key] = val;
                 Save();
             }
         }
+
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         private static void Save()
         {
@@ -95,7 +99,24 @@ namespace Cborchik
             {
                 StringBuilder sb = new StringBuilder();
                 foreach (KeyValuePair<string, string> kv in _set) sb.AppendLine(kv.Key + "=" + kv.Value);
-                File.WriteAllText(SettingsFile(), sb.ToString(), Encoding.UTF8);
+                string file = SettingsFile();
+                string tmp = file + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Utf8NoBom);
+                // атомарная замена: обрыв питания посреди записи не оставит
+                // пустой/полузаписанный settings.ini с потерянными настройками
+                if (File.Exists(file))
+                {
+                    try { File.Replace(tmp, file, null); }
+                    catch (Exception)
+                    {
+                        try { File.Delete(file); } catch (Exception) { }
+                        File.Move(tmp, file);
+                    }
+                }
+                else
+                {
+                    File.Move(tmp, file);
+                }
             }
             catch (Exception ex) { Log.Write("settings save: " + ex.Message); }
         }
