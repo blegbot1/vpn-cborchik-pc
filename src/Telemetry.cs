@@ -199,7 +199,7 @@ namespace Cborchik
         private static void Send(string text)
         {
             if (!_started || string.IsNullOrEmpty(text)) return;
-            string clean = Sanitize(Clip(text, 3600));
+            string clean = Clip(Sanitize(text), 3600);
             lock (Gate)
             {
                 while (Pending.Count >= MaxQueue) Pending.RemoveFirst();
@@ -255,7 +255,9 @@ namespace Cborchik
         {
             string token = Secrets.Token();
             string chat = Secrets.Chat();
-            if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(chat)) return;
+            // не «return»: иначе Loop() сочтёт сообщение доставленным и удалит его
+            if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(chat))
+                throw new Exception("телеграм не настроен");
             string body = "chat_id=" + Uri.EscapeDataString(chat)
                 + "&disable_web_page_preview=true"
                 + "&text=" + Uri.EscapeDataString(text);
@@ -279,9 +281,29 @@ namespace Cborchik
             {
                 s.Write(bytes, 0, bytes.Length);
             }
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            try
             {
-                resp.Close();
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    resp.Close();
+                }
+            }
+            catch (WebException we)
+            {
+                HttpWebResponse er = we.Response as HttpWebResponse;
+                if (er != null)
+                {
+                    int sc = (int)er.StatusCode;
+                    er.Close();
+                    // 4xx (кроме таймаута/лимита) — Telegram отверг само сообщение,
+                    // повтор не поможет: не копим его в очереди навсегда
+                    if (sc >= 400 && sc < 500 && sc != 408 && sc != 429)
+                    {
+                        Log.Write("телеграм: сообщение отклонено (" + sc + ") — пропускаю");
+                        return;
+                    }
+                }
+                throw;
             }
             MarkPosted();
         }
@@ -297,6 +319,8 @@ namespace Cborchik
                 {
                     using (TcpClient c = new TcpClient())
                     {
+                        c.ReceiveTimeout = 8000;
+                        c.SendTimeout = 8000;
                         IAsyncResult ar = c.BeginConnect(ips[i], 443, null, null);
                         if (!ar.AsyncWaitHandle.WaitOne(6000)) continue;
                         c.EndConnect(ar);
@@ -319,7 +343,8 @@ namespace Cborchik
                             {
                                 string status = r.ReadLine();
                                 if (status != null &&
-                                    status.IndexOf(" 200", StringComparison.Ordinal) > 0)
+                                    (status.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) ||
+                                     status.StartsWith("HTTP/1.0 200", StringComparison.Ordinal)))
                                     return true;
                             }
                         }
@@ -368,19 +393,30 @@ namespace Cborchik
                 {
                     sb.AppendLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(s)));
                 }
-                File.WriteAllText(QueuePath(), sb.ToString(), Encoding.UTF8);
+                string p = QueuePath();
+                string tmp = p + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                // атомарная подмена: обрыв записи не должен терять всю очередь
+                if (File.Exists(p)) File.Replace(tmp, p, null);
+                else File.Move(tmp, p);
             }
             catch (Exception) { }
         }
 
-        /// <summary>не даём утечь ключам WARP/WireGuard в чужой чат.</summary>
+        /// <summary>не даём утечь ключам WARP/WireGuard, токенам и паролям в чужой чат.</summary>
         private static string Sanitize(string s)
         {
             if (s == null) return "";
-            return Regex.Replace(
+            string o = Regex.Replace(
                 s,
-                @"(?i)(privatekey|presharedkey|password|passwd|token)\s*[=:]\s*\S+",
+                @"(?i)\b(private[\s_-]*key|preshared[\s_-]*key|pre[\s_-]*shared[\s_-]*key"
+                + @"|public[\s_-]*key|password|passwd|pwd|token|secret|api[\s_-]*key"
+                + @"|auth(?:orization)?|cookie|reserved)\b\s*[=:]\s*\S+",
                 "$1=***");
+            o = Regex.Replace(o, @"(?i)\b(Bearer|bot)\s+[A-Za-z0-9._~+/=-]{8,}", "$1 ***");
+            o = Regex.Replace(o, @"bot\d+:[A-Za-z0-9_-]{15,}", "bot***");
+            o = Regex.Replace(o, @"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43,}={0,2}(?![A-Za-z0-9+/=])", "***");
+            return o;
         }
 
         private static string Clip(string s, int max)

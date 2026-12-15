@@ -54,6 +54,11 @@ namespace Cborchik
                     if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
                     if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
+                        // качаем только ассет этого репозитория по https: API GitHub
+                        // не должен увести загрузчик на посторонний хост
+                        string prefix = "https://github.com/" + Repo + "/releases/download/";
+                        if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (name.IndexOfAny(new char[] { '/', '\\', '\r', '\n' }) >= 0) continue;
                         info.AssetName = name;
                         info.Url = url;
                         break;
@@ -103,6 +108,10 @@ namespace Cborchik
 
         public static string Download(UpdateInfo info)
         {
+            string prefix = "https://github.com/" + Repo + "/releases/download/";
+            if (info == null || string.IsNullOrEmpty(info.Url)
+                || !info.Url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("подозрительная ссылка на обновление");
             string dir = Path.Combine(Path.GetTempPath(), "vpn-cborchik-upd");
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
             Directory.CreateDirectory(dir);
@@ -112,7 +121,9 @@ namespace Cborchik
                 wc.Headers["User-Agent"] = "vpn-cborchik";
                 wc.DownloadFile(info.Url, zip);
             }
-            Log.Write("обновление скачано: " + zip + " (" + new FileInfo(zip).Length + " байт)");
+            long len = new FileInfo(zip).Length;
+            if (len <= 0) throw new Exception("скачался пустой архив обновления");
+            Log.Write("обновление скачано: " + zip + " (" + len + " байт)");
             return zip;
         }
 
@@ -122,10 +133,35 @@ namespace Cborchik
             string payload = Path.Combine(dir, "payload");
             if (Directory.Exists(payload)) Directory.Delete(payload, true);
             Directory.CreateDirectory(payload);
-            ZipFile.ExtractToDirectory(zipPath, payload);
+            // ручная распаковка: штатный ExtractToDirectory в .NET Framework
+            // не защищён от zip-slip (..\ и абсолютные пути в именах записей)
+            string root = Path.GetFullPath(payload).TrimEnd('\\') + "\\";
+            using (ZipArchive za = ZipFile.OpenRead(zipPath))
+            {
+                foreach (ZipArchiveEntry e in za.Entries)
+                {
+                    string rel = e.FullName.Replace('/', '\\');
+                    if (string.IsNullOrEmpty(rel) || rel.EndsWith("\\")) continue;
+                    string full = Path.GetFullPath(Path.Combine(payload, rel));
+                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        throw new Exception("недопустимый путь в архиве обновления: " + e.FullName);
+                    Directory.CreateDirectory(Path.GetDirectoryName(full));
+                    e.ExtractToFile(full, true);
+                }
+            }
             File.Delete(zipPath);
+            if (!File.Exists(Path.Combine(payload, "vpn-cborchik.exe")))
+            {
+                Directory.Delete(payload, true);
+                throw new Exception("в архиве обновления нет vpn-cborchik.exe");
+            }
 
             string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            if (appDir.IndexOfAny(new char[] { '"', '\r', '\n', '%' }) >= 0)
+            {
+                Directory.Delete(payload, true);
+                throw new Exception("путь установки содержит недопустимые символы: " + appDir);
+            }
             string bat = Path.Combine(dir, "apply.bat");
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("@echo off");
