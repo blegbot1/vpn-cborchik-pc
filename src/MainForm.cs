@@ -1299,6 +1299,7 @@ namespace Cborchik
                     Store.Set("config", _sel);
                     RefreshSelCache();
                     _state = St.Up;
+                    Telemetry.Connected();
                     _upSince = DateTime.Now;
                     _prevRx = 0;
                     _prevTx = 0;

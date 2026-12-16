@@ -28,6 +28,7 @@ namespace Cborchik
 
         private static readonly LinkedList<string> Pending = new LinkedList<string>();
         private static readonly object Gate = new object();
+        private static readonly object CounterGate = new object();
         private static volatile bool _started;
         private static volatile bool _posted;
         private static volatile bool _missingLogged;
@@ -53,6 +54,7 @@ namespace Cborchik
                 return;
             }
             _started = true;
+            StatsBeacon.Start();
             string n = Store.Get("user_name", "");
             if (!string.IsNullOrWhiteSpace(n)) _name = n.Trim();
             lock (Gate) LoadQueue();
@@ -136,7 +138,7 @@ namespace Cborchik
             return "гость";
         }
 
-        private static string InstallId()
+        internal static string InstallId()
         {
             string id = Store.Get("install_id", "");
             if (string.IsNullOrWhiteSpace(id))
@@ -148,6 +150,32 @@ namespace Cborchik
             return id;
         }
 
+        internal static string CurrentName()
+        {
+            return string.IsNullOrEmpty(_name) ? "гость" : _name;
+        }
+
+        private static void Bump(string key)
+        {
+            try
+            {
+                lock (CounterGate)
+                {
+                    int v = Store.GetInt(key, 0) + 1;
+                    Store.Set(key, v.ToString());
+                }
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>туннель поднят: счётчик подключений + свежий бекон статистики.</summary>
+        public static void Connected()
+        {
+            if (!_started) return;
+            Bump("stat_conns");
+            StatsBeacon.Notify();
+        }
+
         public static string Header()
         {
             return "💻 ПК · v" + Program.Version() + " · Windows " + Environment.OSVersion.Version
@@ -157,7 +185,9 @@ namespace Cborchik
         /// <summary>отчёт при каждом запуске программы.</summary>
         public static void AppStart()
         {
+            Bump("stat_runs");
             Send("🚀 " + _name + " · " + Header() + "\nзапуск " + DateTime.Now.ToString("dd.MM HH:mm:ss"));
+            StatsBeacon.Notify();
         }
 
         /// <summary>хук из Log: ошибка уходит вместе с последними строками лога.</summary>
@@ -179,8 +209,10 @@ namespace Cborchik
             string tail;
             try { tail = Log.Tail(20); }
             catch (Exception) { tail = ""; }
+            Bump("stat_errs");
             Send("⚠️ " + _name + " · " + Header() + "\n"
                 + "ошибка: " + msg.Trim() + "\n\n" + Clip(tail, 2600));
+            StatsBeacon.Notify();
         }
 
         public static void Flush(int maxMs)

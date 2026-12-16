@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.19";
+            return "1.20";
         }
 
         [STAThread]
@@ -38,6 +38,16 @@ namespace Cborchik
                 }
                 Console.SetOut(old);
                 File.WriteAllText(outFile, sw.ToString(), Encoding.UTF8);
+                return;
+            }
+
+            if (args.Length > 0 && args[0] == "/beacon")
+            {
+                string outFile = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "cborchik-beacon.txt");
+                string res;
+                try { res = StatsBeacon.SendSync() ? "beacon ok" : "beacon fail"; }
+                catch (Exception ex) { res = "beacon err: " + ex.Message; }
+                File.WriteAllText(outFile, res, Encoding.UTF8);
                 return;
             }
 
@@ -210,6 +220,7 @@ namespace Cborchik
 
             string[] cfgs = Store.Configs();
             Check("конфиги", cfgs.Length > 0, cfgs.Length + " шт");
+            Check("stats seal", StatsBeacon.SelfTest(), "CBT1 AES-CBC+HMAC");
 
             try
             {
