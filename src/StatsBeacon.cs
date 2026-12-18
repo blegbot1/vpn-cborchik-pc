@@ -132,6 +132,7 @@ namespace Cborchik
             d["r"] = Store.GetInt("stat_runs", 0);
             d["c"] = Store.GetInt("stat_conns", 0);
             d["e"] = Store.GetInt("stat_errs", 0);
+            Usage.Fill(d); // трафик/время в VPN, календарь дней, часы, сервер
             d["ts"] = NowSec();
             string json;
             try { json = new JavaScriptSerializer().Serialize(d); }

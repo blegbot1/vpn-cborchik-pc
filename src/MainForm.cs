@@ -472,6 +472,7 @@ namespace Cborchik
             // выход ждал PowerShell/NetOk несколько лишних секунд
             try { if (dirty) Engine.ResetNetwork(); else Engine.FlushDns(); } catch (Exception) { }
             try { File.Delete(Path.Combine(Store.Root(), "alive.txt")); } catch (Exception) { }
+            Usage.Save(true);
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             Application.Exit();
         }
@@ -686,6 +687,8 @@ namespace Cborchik
         private void Tick()
         {
             _tick++;
+            // переход туннеля вверх/вниз: на остановке Usage сбрасывает накопленное
+            Usage.NoteState(_state == St.Up);
             Heartbeat();
             if (_tab == 3 && _tick % 2 == 0) RefreshLog();
             if (_tick % 3 == 0)
@@ -742,6 +745,17 @@ namespace Cborchik
                 _rx = st.Rx;
                 _tx = st.Tx;
                 if (!st.Up) { _down = 0; _up = 0; }
+
+                // копилка использования VPN: байты/секунды тика, сессия и сервер.
+                // Считаем только когда туннель реально поднят (st.Up), иначе время
+                // тика попало бы в «в туннеле» при мгновенном сбое статов.
+                if (st.Up)
+                {
+                    Usage.Add(dr, dt, sec);
+                    if (_tick % 5 == 0)
+                        Usage.Session((DateTime.Now - _upSince).TotalSeconds, NodeLabel(_upName));
+                    if (_tick % 30 == 0) Usage.Save(false);
+                }
 
                 if (_down > _peakDown) _peakDown = _down;
                 if (_up > _peakUp) _peakUp = _up;
