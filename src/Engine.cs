@@ -181,10 +181,7 @@ namespace Cborchik
                 for (int i = 0; i < all.Length; i++)
                 {
                     NetworkInterface ni = all[i];
-                    string desc = ni.Description == null ? "" : ni.Description;
                     bool match = string.Equals(ni.Name, tunnel, StringComparison.OrdinalIgnoreCase);
-                    if (!match) match = desc.IndexOf("AmneziaWG", StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!match) match = desc.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (!match) continue;
                     bool up = ni.OperationalStatus == OperationalStatus.Up;
                     long rx = 0, tx = 0;

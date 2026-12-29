@@ -10,7 +10,9 @@ namespace Cborchik
     {
         // порядок = вероятность для WARP: 500/2408/4500 отвечают чаще всего.
         // 8080 для UDP-WARP бесполезен — выкинут, чтобы не тратить ~5 с на перебор.
-        private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 443, 53 };
+        // 443/53 у Cloudflare WARP мертвы на всех anycast-хостах (живой замер),
+        // 864/878/8854 — отвечают handshake'ом, если провайдер режет 500/2408.
+        private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 864, 878, 8854 };
         private static readonly object Gate = new object();
 
         public static int[] Ports(string conf)
@@ -137,6 +139,13 @@ namespace Cborchik
                 if (rc != 0)
                 {
                     Log.Write("порт " + port + ": install rc=" + rc + " " + OneLine(outText));
+                    // таймаут/сбой установки мог оставить службу или адаптер:
+                    // на следующем порту install упал бы с "already installed and running"
+                    if (Engine.ServiceExists(name))
+                    {
+                        string ou;
+                        Engine.Uninstall(name, out ou);
+                    }
                     continue;
                 }
                 // Wintun по умолчанию 8500: крупные пакеты теряются, страницы виснут.
@@ -165,9 +174,12 @@ namespace Cborchik
                         ok = true;
                         break;
                     }
-                    if (!Engine.ServiceExists(name))
+                    // ServiceExists остаётся true у упавшей службы (она в SCM
+                    // в состоянии STOPPED) — смерть ловим по RunState
+                    string svcState = Engine.RunState(name);
+                    if (svcState == "stopped" || svcState == "none")
                     {
-                        Log.Write("порт " + port + ": сервис умер, " + OneLine(raw));
+                        Log.Write("порт " + port + ": сервис умер (" + svcState + "), " + OneLine(raw));
                         break;
                     }
                 }
@@ -221,7 +233,15 @@ namespace Cborchik
                     // handshake без трафика на трёх портах подряд — это не сеть,
                     // а мёртвый/забаненный ключ: дальше перебирать смысла нет
                     noTraffic++;
-                    if (noTraffic >= 3) { error = "ключ WARP не пропускает трафик — сгенерируй новый"; break; }
+                    if (noTraffic >= 3)
+                    {
+                        // при активном чужом VPN пакеты уходят в его /1-маршруты,
+                        // и виноват не ключ WARP — не шлём человека генерить новый
+                        error = foreign.Length > 0
+                            ? "трафик перехватывает другой VPN (" + foreign[0] + ") — закрой его"
+                            : "ключ WARP не пропускает трафик — сгенерируй новый";
+                        break;
+                    }
                 }
                 // антибан: пауза перед следующим портом со случайным разбросом —
                 // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
@@ -229,8 +249,16 @@ namespace Cborchik
             }
 
             if (error.Length == 0) error = "handshake не получен ни на одном порту";
-            if (foreign.Length > 0) error += " · закрой другой VPN (" + foreign[0] + ")";
-            Log.Write("подключение не удалось (" + error + "), чищу сеть");
+            if (error == "отменено")
+            {
+                Log.Write("подключение отменено, чищу сеть");
+            }
+            else
+            {
+                if (foreign.Length > 0 && error.IndexOf("закрой", StringComparison.OrdinalIgnoreCase) < 0)
+                    error += " · закрой другой VPN (" + foreign[0] + ")";
+                Log.Write("подключение не удалось (" + error + "), чищу сеть");
+            }
             Engine.ResetNetwork();
             return null;
         }
