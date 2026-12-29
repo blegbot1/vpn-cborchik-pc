@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.21";
+            return "1.22";
         }
 
         [STAThread]
@@ -224,7 +224,7 @@ namespace Cborchik
 
             try
             {
-                WarpAccount a = Warp.Register();
+                WarpAccount a = Warp.Register(1, 5000);
                 Check("warp register", true, a.V4 + " / " + a.PublicKey.Substring(0, 8) + "...");
                 string conf = Warp.BuildConf(a);
                 // маску проверяем только когда она включена: с warp_mask=0

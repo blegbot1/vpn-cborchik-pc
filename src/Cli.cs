@@ -69,7 +69,13 @@ namespace Cborchik
                 }
                 else if (cmd == "/warp")
                 {
-                    WarpAccount a = Warp.Register();
+                    WarpAccount a;
+                    try { a = Warp.Register(1, 5000); }
+                    catch (Exception)
+                    {
+                        // API режется по SNI — берём встроенный ключ, а не падаем
+                        a = Warp.FromTemplate();
+                    }
                     string conf = Warp.BuildConf(a);
                     string path = Store.AddFromText("warp-" + DateTime.Now.ToString("HHmmss"), conf);
                     sb.AppendLine("OK " + path);

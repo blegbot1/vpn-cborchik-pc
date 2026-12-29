@@ -511,13 +511,20 @@ namespace Cborchik
 
         public static WarpAccount Register()
         {
-            return Register(3, 12000);
+            return Register(1, 6000);
         }
 
         public static WarpAccount Register(int attempts, int timeoutMs)
         {
             if (attempts < 1) attempts = 1;
             if (timeoutMs < 2000) timeoutMs = 2000;
+            // api.cloudflareclient.com режется по SNI: после недавней неудачи
+            // не ждём таймаут каждый раз — сразу уходим на встроенный ключ
+            long failTs;
+            long.TryParse(Store.Get("warp_reg_fail_ts", "0"), out failTs);
+            long nowSec = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            if (failTs > 0 && nowSec - failTs >= 0 && nowSec - failTs < 300)
+                throw new Exception("api.cloudflareclient.com недавно не отвечал");
             byte[] priv = new byte[32];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(priv);
             byte[] pub = X25519(priv, BasePoint());
@@ -559,7 +566,10 @@ namespace Cborchik
                 }
             }
             if (string.IsNullOrEmpty(resp))
+            {
+                Store.Set("warp_reg_fail_ts", nowSec.ToString());
                 throw new Exception(last != null ? last.Message : "пустой ответ cloudflare");
+            }
 
             JavaScriptSerializer js = new JavaScriptSerializer();
             Dictionary<string, object> root = JDict(js.DeserializeObject(resp));
@@ -593,6 +603,7 @@ namespace Cborchik
 
             if (a.PublicKey.Length == 0) throw new Exception("в ответе нет публичного ключа пира");
             if (a.V4.Length == 0) throw new Exception("в ответе нет адреса");
+            Store.Set("warp_reg_fail_ts", "0");
             return a;
         }
 
