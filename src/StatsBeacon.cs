@@ -586,7 +586,7 @@ namespace Cborchik
                         lock (Gate)
                         {
                             List<string> lines = ReadQueue();
-                            if (lines.Count > 0) lines.RemoveAt(0);
+                            if (lines.Count > 0 && lines[0] == head) lines.RemoveAt(0);
                             WriteQueue(lines);
                         }
                         continue;
@@ -599,7 +599,9 @@ namespace Cborchik
                     lock (Gate)
                     {
                         List<string> lines = ReadQueue();
-                        if (lines.Count > 0) lines.RemoveAt(0);
+                        // голова могла быть вытеснена переполнением во время Publish —
+                        // не снимаем чужое (следующее неотправленное) сообщение
+                        if (lines.Count > 0 && lines[0] == head) lines.RemoveAt(0);
                         WriteQueue(lines);
                     }
                     _nextFlush = DateTime.MinValue;

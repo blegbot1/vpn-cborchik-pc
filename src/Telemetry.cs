@@ -260,7 +260,10 @@ namespace Cborchik
                     Post(text);
                     lock (Gate)
                     {
-                        if (Pending.Count > 0) Pending.RemoveFirst();
+                        // снимаем именно отправленное: пока шёл Post(), очередь
+                        // могла переполниться и Send() уже выкинул голову — тогда
+                        // RemoveFirst() снял бы СЛЕДУЮЩЕЕ неотправленное сообщение
+                        if (Pending.Count > 0 && Pending.First.Value == text) Pending.RemoveFirst();
                         SaveQueue();
                     }
                     Sleep(GapMs);

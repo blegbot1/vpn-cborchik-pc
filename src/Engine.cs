@@ -452,6 +452,12 @@ namespace Cborchik
 
         public static void ResetNetwork()
         {
+            // Тот же монитор, что у Tunnel.Start/Stop: новый коннект не может
+            // стартовать, пока идёт сброс сети (иначе ResetNetwork снимал уже
+            // поднятый сервис нового туннеля). Monitor реентрантен — вызов из
+            // StartLocked и StopAndReset на том же потоке не блокируется.
+            lock (Tunnel.Gate)
+            {
             // параллельные вызовы (отмена из UI + финализация в фоновом потоке +
             // сторож) раньше выстраивались в очередь: каждый ждал свой PowerShell
             // по 15 секунд, и «не подключилось» всплывало на полминуты позже.
@@ -485,6 +491,7 @@ namespace Cborchik
             {
                 System.Threading.Interlocked.Exchange(ref _resetting, 0);
             }
+            }
         }
 
         private static bool IsOurs(string name, string desc, string[] tunnels)
@@ -493,8 +500,17 @@ namespace Cborchik
             {
                 if (string.Equals(name, tunnels[i], StringComparison.OrdinalIgnoreCase)) return true;
             }
-            // адаптер мог остаться от уже удалённой службы — его выдаёт драйвер
-            return desc != null && desc.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) >= 0;
+            // адаптер мог остаться от уже удалённой НАШЕЙ службы: его выдаёт
+            // имя — оно совпадает с одним из наших конфигов в tunnels\\.
+            // по description ("Amnezia"/"WireGuard"/"Wintun") чужой клиент
+            // (AmneziaVPN, INCY, ...) не наш: раньше сброс сети сносил его адаптер.
+            try
+            {
+                if (!string.IsNullOrEmpty(name) && File.Exists(Path.Combine(Store.TunnelsDir(), name + ".conf")))
+                    return true;
+            }
+            catch (Exception) { }
+            return false;
         }
 
         /// <summary>есть ли ЖИВОЙ (Up) НАШ туннельный адаптер. Раньше проверялись все
@@ -550,19 +566,36 @@ namespace Cborchik
         {
             // фильтр только по НАШИМ именам: иначе Remove-NetAdapter сносил
             // Wintun-адаптер работающего чужого клиента и оставлял его без сети.
-            StringBuilder list = new StringBuilder();
+            // имена адаптеров = имена НАШИХ туннелей (из служб и наших конфигов):
+            // чужой AmneziaVPN/INCY с другим именем не трогаем. Раньше фильтр
+            // `-like '*Amnezia*'` сносил адаптер любого стороннего Amnezia-клиента.
+            List<string> all = new List<string>();
             for (int i = 0; i < tunnels.Length; i++)
             {
                 if (tunnels[i].Length == 0) continue;
+                if (!all.Contains(tunnels[i])) all.Add(tunnels[i]);
+            }
+            try
+            {
+                string[] confs = Directory.GetFiles(Store.TunnelsDir(), "*.conf");
+                for (int i = 0; i < confs.Length; i++)
+                {
+                    string n = Path.GetFileNameWithoutExtension(confs[i]);
+                    if (n.Length > 0 && !all.Contains(n)) all.Add(n);
+                }
+            }
+            catch (Exception) { }
+            StringBuilder list = new StringBuilder();
+            for (int i = 0; i < all.Count; i++)
+            {
                 if (list.Length > 0) list.Append(",");
-                list.Append("'").Append(tunnels[i].Replace("'", "''")).Append("'");
+                list.Append("'").Append(all[i].Replace("'", "''")).Append("'");
             }
             string names = "@(" + list + ")";
-            // имена адаптеров = имена наших туннелей; description — только Amnezia
             PowerShell(
-                "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { ($_.Name -in " + names + ") -or ($_.InterfaceDescription -like '*Amnezia*') } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
-                + "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -in " + names + ") -or ($_.InterfaceAlias -like '*Amnezia*' -or $_.InterfaceAlias -like '*vpn-cborchik*') } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; "
-                + "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { ($_.InterfaceAlias -in " + names + ") -or ($_.InterfaceAlias -like '*Amnezia*') } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
+                "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -in " + names + " } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
+                + "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -in " + names + " } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; "
+                + "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -in " + names + " } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null");
         }
 
         /// <summary>MTU туннельного адаптера. AmneziaWG ставит 8500 по умолчанию для
@@ -572,7 +605,7 @@ namespace Cborchik
         {
             if (mtu <= 0) mtu = 1280;
             if (mtu < 576) mtu = 576;
-            if (mtu > 1420) mtu = 1420;
+            if (mtu > 1500) mtu = 1500; // согласовано с Warp.Opts (warp_mtu 576..1500)
             string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
             string[] fams = new string[] { "ipv4", "ipv6" };
             for (int f = 0; f < fams.Length; f++)
@@ -672,7 +705,7 @@ namespace Cborchik
                 if (eq <= 0) continue;
                 if (!string.Equals(t.Substring(0, eq).Trim(), "MTU", StringComparison.OrdinalIgnoreCase)) continue;
                 int v;
-                if (int.TryParse(t.Substring(eq + 1).Trim(), out v) && v >= 576 && v <= 1420) return v;
+                if (int.TryParse(t.Substring(eq + 1).Trim(), out v) && v >= 576 && v <= 1500) return v;
             }
             return 1280;
         }

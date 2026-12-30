@@ -337,7 +337,10 @@ namespace Cborchik
                 try { live = Tunnel.Adopt(); } catch (Exception) { }
                 if (live == null)
                 {
-                    Engine.ResetNetwork();
+                    // пока шёл Adopt(), пользователь мог уже начать подключаться или
+                    // подключиться: сброс сети не должен снести новый туннель
+                    if (_state == St.Idle && _upName.Length == 0 && _pendingName.Length == 0 && !_starting)
+                        Engine.ResetNetwork();
                     return;
                 }
                 // handshake — не гарантия: если трафик не идёт, снимаем туннель и возвращаем сеть
@@ -985,8 +988,8 @@ namespace Cborchik
                 // на десятки секунд (sc/ipconfig/powershell), и отмена «не работала»
                 Thread ct = new Thread(delegate()
                 {
-                    try { if (!string.IsNullOrEmpty(tun)) Tunnel.Stop(tun); }
-                    finally { Engine.ResetNetwork(); }
+                    try { Tunnel.StopAndReset(tun); }
+                    catch (Exception ex) { Log.Write("отмена: сброс сети: " + ex.Message); }
                 });
                 ct.IsBackground = true;
                 ct.Start();
@@ -1333,7 +1336,9 @@ namespace Cborchik
 
         private void StopAsync()
         {
-            
+            // поколение: если после остановки пользователь успел отменить/подключить
+            // новый туннель, хвост старого потока не должен сбрасывать UI в Idle
+            int run = ++_runId;
             _state = St.Busy;
             _busySince = DateTime.MinValue;
             _pendingName = "";
@@ -1341,15 +1346,11 @@ namespace Cborchik
             string tun = _upName;
             Thread t = new Thread(delegate()
             {
-                try { Tunnel.Stop(tun); }
-                finally
-                {
-                    // после снятия туннеля гарантированно возвращаем маршруты и dns,
-                    // иначе «отключился — а интернета нет» до перезагрузки
-                    Engine.ResetNetwork();
-                }
+                try { Tunnel.StopAndReset(tun); }
+                catch (Exception ex) { Log.Write("остановка: сброс сети: " + ex.Message); }
                 Ui(delegate
                 {
+                    if (run != _runId) return;
                     _upName = "";
                     _state = St.Idle;
                     _down = 0;

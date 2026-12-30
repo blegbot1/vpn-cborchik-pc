@@ -13,7 +13,7 @@ namespace Cborchik
         // 443/53 у Cloudflare WARP мертвы на всех anycast-хостах (живой замер),
         // 864/878/8854 — отвечают handshake'ом, если провайдер режет 500/2408.
         private static readonly int[] ExtraPorts = new int[] { 500, 2408, 4500, 1701, 864, 878, 8854 };
-        private static readonly object Gate = new object();
+        internal static readonly object Gate = new object();
 
         public static int[] Ports(string conf)
         {
@@ -189,6 +189,7 @@ namespace Cborchik
                                 continue;
                             }
                             tableOff = true;
+                            preferTableOff = true; // следующие хосты сразу с Table = off
                             Store.Set("wfp_tableoff", "1");
                         }
                     }
@@ -340,6 +341,23 @@ namespace Cborchik
         }
 
         public static void Stop(string tunnel)
+        {
+            lock (Gate) { StopLocked(tunnel); }
+        }
+
+        /// <summary>Снять туннель и сбросить сеть атомарно относительно
+        /// Start/Stop: пока идёт сброс, новый коннект не стартует и его
+        /// сервис/адаптер не будет снесён сбросом отмены.</summary>
+        public static void StopAndReset(string tunnel)
+        {
+            lock (Gate)
+            {
+                if (!string.IsNullOrEmpty(tunnel)) StopLocked(tunnel);
+                Engine.ResetNetwork();
+            }
+        }
+
+        private static void StopLocked(string tunnel)
         {
             if (string.IsNullOrEmpty(tunnel)) return;
             // uninstall с коротким таймаутом: не ждём 30 с, если amneziawg.exe завис
