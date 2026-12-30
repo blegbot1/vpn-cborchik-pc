@@ -106,6 +106,8 @@ namespace Cborchik
 
         public static int Uninstall(string tunnel, out string output)
         {
+            // маршруты, добавленные вручную для Table = off, снимаем до удаления
+            RemoveTunnelRoutes(tunnel);
             int rc = Exec(WgExe(), "/uninstalltunnelservice " + tunnel, 10000, out output);
             // если amneziawg.exe завис/таймаутнул, сервис и wintun-адаптер остаются
             // с маршрутом 0.0.0.0/0 — это и есть «после неудачного коннекта нет сети».
@@ -597,6 +599,65 @@ namespace Cborchik
             string o;
             Exec(netsh, "interface ipv4 set interface \"" + tunnel + "\" metric="
                 + metric.ToString() + " store=active", 5000, out o);
+        }
+
+        /// <summary>Включает Table = off в [Interface] (замена существующего или
+        /// вставка после заголовка). Нужно как обход бага WFP: транзакция из
+        /// 6+ фильтров на Windows 11 26100 падает с FWP_E_IN_USE, а с Table=off
+        /// движок ставит только 4 фильтра permitWireGuardService.</summary>
+        public static string WithTableOff(string conf)
+        {
+            if (string.IsNullOrEmpty(conf)) return conf;
+            string[] lines = conf.Replace("\r", "").Split('\n');
+            StringBuilder sb = new StringBuilder();
+            bool hasIface = false, done = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                int eq = t.IndexOf('=');
+                if (!done && eq > 0 && string.Equals(t.Substring(0, eq).Trim(), "Table", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine("Table = off");
+                    done = true;
+                    continue;
+                }
+                sb.AppendLine(lines[i]);
+                if (!hasIface && string.Equals(t, "[Interface]", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasIface = true;
+                    if (!done) { sb.AppendLine("Table = off"); done = true; }
+                }
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Маршруты AllowedIPs (0.0.0.0/0, ::/0) через туннель: движок
+        /// при Table = off их не добавляет. Два /1 вместо /0, чтобы не спорить
+        /// с default-маршрутом физического интерфейса.</summary>
+        public static void AddTunnelRoutes(string tunnel)
+        {
+            if (string.IsNullOrEmpty(tunnel)) return;
+            string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+            string o;
+            Exec(netsh, "interface ipv4 add route 0.0.0.0/1 \"" + tunnel + "\" 0.0.0.0 metric=1 store=active", 5000, out o);
+            Exec(netsh, "interface ipv4 add route 128.0.0.0/1 \"" + tunnel + "\" 0.0.0.0 metric=1 store=active", 5000, out o);
+            Exec(netsh, "interface ipv6 add route ::/1 \"" + tunnel + "\" metric=1 store=active", 5000, out o);
+            Exec(netsh, "interface ipv6 add route 8000::/1 \"" + tunnel + "\" metric=1 store=active", 5000, out o);
+        }
+
+        public static void RemoveTunnelRoutes(string tunnel)
+        {
+            if (string.IsNullOrEmpty(tunnel)) return;
+            try
+            {
+                string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+                string o;
+                Exec(netsh, "interface ipv4 delete route 0.0.0.0/1 \"" + tunnel + "\" store=active", 4000, out o);
+                Exec(netsh, "interface ipv4 delete route 128.0.0.0/1 \"" + tunnel + "\" store=active", 4000, out o);
+                Exec(netsh, "interface ipv6 delete route ::/1 \"" + tunnel + "\" store=active", 4000, out o);
+                Exec(netsh, "interface ipv6 delete route 8000::/1 \"" + tunnel + "\" store=active", 4000, out o);
+            }
+            catch (Exception) { }
         }
 
         /// <summary>MTU из конфига (или дефолт WARP 1280).</summary>

@@ -120,37 +120,90 @@ namespace Cborchik
 
             int[] ports = Ports(text);
             string[] hosts = Warp.Hosts(text);
+            if (hosts.Length == 0) hosts = new string[] { null };
+            bool preferTableOff = Store.Get("wfp_tableoff", "0") == "1";
             int noTraffic = 0;
-            for (int attempt = 0; attempt < ports.Length; attempt++)
+            // сначала все хосты на первый порт (обычно 500 — живой у WARP),
+            // потом следующие порты; общий потолок попыток, чтобы не висеть
+            int maxAttempts = 20;
+            int attempts = 0;
+            for (int pi = 0; pi < ports.Length && attempts < maxAttempts; pi++)
             {
-                if (IsCancelled(cancelled)) { error = "отменено"; break; }
-
-                int port = ports[attempt];
-                string host = hosts.Length > 0 ? hosts[attempt % hosts.Length] : null;
-                string conf = Warp.Obfuscate(Warp.Endpoint(text, host, port));
-                // диагностика: в лог попадает полный след попытки, чтобы разбирать сбои
-                Log.Write("попытка " + (attempt + 1) + "/" + ports.Length + ": "
-                    + (host == null ? "endpoint-из-конфига" : host) + ":" + port);
-                try { File.WriteAllText(tunPath, conf, utf8); }
-                catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
-
-                string outText;
-                int rc = Engine.Install(tunPath, out outText);
-                if (rc != 0)
+                int port = ports[pi];
+                for (int hi = 0; hi < hosts.Length && attempts < maxAttempts; hi++)
                 {
-                    Log.Write("порт " + port + ": install rc=" + rc + " " + OneLine(outText));
-                    // таймаут/сбой установки мог оставить службу или адаптер:
-                    // на следующем порту install упал бы с "already installed and running"
-                    if (Engine.ServiceExists(name))
+                    attempts++;
+                    if (IsCancelled(cancelled)) { error = "отменено"; break; }
+                    string host = hosts[hi];
+                    string conf = Warp.Obfuscate(Warp.Endpoint(text, host, port));
+                    bool tableOff = preferTableOff;
+                    if (tableOff) conf = Engine.WithTableOff(conf);
+                    // диагностика: в лог попадает полный след попытки, чтобы разбирать сбои
+                    Log.Write("попытка " + attempts + "/" + maxAttempts + ": "
+                        + (host == null ? "endpoint-из-конфига" : host) + ":" + port
+                        + (tableOff ? " (Table = off)" : ""));
+                    try { File.WriteAllText(tunPath, conf, utf8); }
+                    catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
+
+                    string outText;
+                    int rc = Engine.Install(tunPath, out outText);
+                    if (rc != 0)
                     {
-                        string ou;
-                        Engine.Uninstall(name, out ou);
+                        Log.Write("порт " + port + ": install rc=" + rc + " " + OneLine(outText));
+                        // таймаут/сбой установки мог оставить службу или адаптер:
+                        // на следующем порту install упал бы с "already installed and running"
+                        if (Engine.ServiceExists(name))
+                        {
+                            string ou;
+                            Engine.Uninstall(name, out ou);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                // Wintun по умолчанию 8500: крупные пакеты теряются, страницы виснут.
-                Engine.SetMtu(name, Engine.MtuOf(conf));
-                Engine.SetMetric(name, 1);
+                    if (!tableOff)
+                    {
+                        // на Windows 11 26100 WFP-транзакция из >= 6 фильтров падает
+                        // с FWP_E_IN_USE, и служба умирает на EnableFirewall.
+                        // Ловим за ~1 с и повторяем тот же endpoint с Table = off:
+                        // движок ставит 4 фильтра, маршруты добавляем сами.
+                        string st = "";
+                        for (int w = 0; w < 10; w++)
+                        {
+                            Thread.Sleep(150);
+                            st = Engine.RunState(name);
+                            if (st == "stopped" || st == "none") break;
+                        }
+                        if (st == "stopped" || st == "none")
+                        {
+                            Log.Write("порт " + port + ": служба умерла на EnableFirewall — повтор с Table = off");
+                            string ou;
+                            Engine.Uninstall(name, out ou);
+                            Thread.Sleep(150);
+                            conf = Engine.WithTableOff(conf);
+                            try { File.WriteAllText(tunPath, conf, utf8); }
+                            catch (Exception ex) { error = "не записал конфиг: " + ex.Message; return null; }
+                            rc = Engine.Install(tunPath, out outText);
+                            if (rc != 0)
+                            {
+                                Log.Write("порт " + port + ": install(Table=off) rc=" + rc + " " + OneLine(outText));
+                                if (Engine.ServiceExists(name)) { string ou2; Engine.Uninstall(name, out ou2); }
+                                continue;
+                            }
+                            tableOff = true;
+                            Store.Set("wfp_tableoff", "1");
+                        }
+                    }
+                    // Wintun поднимается асинхронно: ждём адаптер, потом MTU/метрику/маршруты
+                    for (int w = 0; w < 25; w++)
+                    {
+                        if (Engine.ReadStats(name).Up) break;
+                        string st2 = Engine.RunState(name);
+                        if (st2 == "stopped" || st2 == "none") break;
+                        Thread.Sleep(100);
+                    }
+                    // Wintun по умолчанию 8500: крупные пакеты теряются, страницы виснут.
+                    Engine.SetMtu(name, Engine.MtuOf(conf));
+                    Engine.SetMetric(name, 1);
+                    if (tableOff) Engine.AddTunnelRoutes(name);
 
                 bool ok = false;
                 bool userStop = false;
@@ -246,6 +299,8 @@ namespace Cborchik
                 // антибан: пауза перед следующим портом со случайным разбросом —
                 // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
                 Thread.Sleep(150 + Warp.RN(0, 350));
+                }
+                if (error.Length > 0) break;
             }
 
             if (error.Length == 0) error = "handshake не получен ни на одном порту";

@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.22";
+            return "1.23";
         }
 
         [STAThread]
