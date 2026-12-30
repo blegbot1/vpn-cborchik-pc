@@ -22,7 +22,18 @@ namespace Cborchik
             int good = Store.GetInt("last_port", 0);
             int basePort = PortOf(conf);
             if (good > 0 && good != basePort) list.Add(good);
-            if (basePort > 0) list.Add(basePort);
+            if (Warp.IsCloudflare(Warp.HostOf(conf)))
+            {
+                // у WARP :500 — основной живой порт (проверено на ПК/телефоне):
+                // ставим его первым, чтобы при 9+ хостах и потолке 20 попыток
+                // не тратить все попытки на базовый 2408/4500 по всем хостам
+                if (!list.Contains(500)) list.Add(500);
+                if (basePort > 0 && !list.Contains(basePort)) list.Add(basePort);
+            }
+            else if (basePort > 0)
+            {
+                list.Add(basePort);
+            }
             for (int i = 0; i < ExtraPorts.Length; i++)
             {
                 int p = ExtraPorts[i];

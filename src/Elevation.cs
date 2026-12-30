@@ -164,6 +164,39 @@ namespace Cborchik
             return RunTask();
         }
 
+        // Защита от петли запусков: если задача vpn-cborchik по какой-то причине
+        // стартует процесс БЕЗ прав администратора, неадминская копия снова зовёт
+        // schtasks /run — и так до бесконечности. Метка живёт 20 с: увидели её
+        // в неадминском процессе — значит попытка повышения только что была и
+        // не сработала, выходим с сообщением вместо нового витка.
+        private static string ElevateMarker()
+        {
+            return Path.Combine(Store.Root(), "elevate_try.txt");
+        }
+
+        public static bool ElevateLoopDetected()
+        {
+            try
+            {
+                string p = ElevateMarker();
+                if (!File.Exists(p)) return false;
+                return (DateTime.UtcNow - File.GetLastWriteTimeUtc(p)).TotalSeconds <= 20;
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static void MarkElevateAttempt()
+        {
+            try { File.WriteAllText(ElevateMarker(), DateTime.UtcNow.Ticks.ToString()); }
+            catch (Exception) { }
+        }
+
+        public static void ClearElevateAttempt()
+        {
+            try { File.Delete(ElevateMarker()); }
+            catch (Exception) { }
+        }
+
         private static string Escape(string s)
         {
             return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");

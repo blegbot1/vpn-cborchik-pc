@@ -12,7 +12,7 @@ namespace Cborchik
     {
         public static string Version()
         {
-            return "1.24";
+            return "1.25";
         }
 
         [STAThread]
@@ -65,10 +65,26 @@ namespace Cborchik
                     TouchShow();
                     return;
                 }
+                if (Elevation.ElevateLoopDetected())
+                {
+                    // задача vpn-cborchik запустила нас без админ-прав — второй
+                    // schtasks /run дал бы бесконечный цикл процессов
+                    Elevation.ClearElevateAttempt();
+                    Log.Write("повышение прав не сработало (задача " + Elevation.TaskName + " без прав админа?) — выход");
+                    try
+                    {
+                        MessageBox.Show("Не удалось получить права администратора: задача vpn-cborchik запускает без прав.\nЗапусти вручную от имени администратора или пересоздай задачу.",
+                            "vpn-cborchik");
+                    }
+                    catch (Exception) { }
+                    return;
+                }
+                Elevation.MarkElevateAttempt();
                 if (Elevation.TrySilentElevate()) return;
                 Relaunch(args);
                 return;
             }
+            Elevation.ClearElevateAttempt();
 
             Elevation.EnsureRegistered();
 

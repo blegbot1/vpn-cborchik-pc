@@ -672,10 +672,13 @@ namespace Cborchik
             if (string.IsNullOrEmpty(tunnel)) return;
             string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
             string o;
-            Exec(netsh, "interface ipv4 add route 0.0.0.0/1 \"" + tunnel + "\" 0.0.0.0 metric=1 store=active", 5000, out o);
-            Exec(netsh, "interface ipv4 add route 128.0.0.0/1 \"" + tunnel + "\" 0.0.0.0 metric=1 store=active", 5000, out o);
-            Exec(netsh, "interface ipv6 add route ::/1 \"" + tunnel + "\" metric=1 store=active", 5000, out o);
-            Exec(netsh, "interface ipv6 add route 8000::/1 \"" + tunnel + "\" metric=1 store=active", 5000, out o);
+            List<string[]> routes = TunnelRoutes(tunnel);
+            for (int i = 0; i < routes.Count; i++)
+            {
+                string family = routes[i][0], prefix = routes[i][1], next = routes[i][2];
+                Exec(netsh, "interface " + family + " add route " + prefix + " \"" + tunnel + "\""
+                    + (next.Length > 0 ? " " + next : "") + " metric=1 store=active", 5000, out o);
+            }
         }
 
         public static void RemoveTunnelRoutes(string tunnel)
@@ -685,12 +688,88 @@ namespace Cborchik
             {
                 string netsh = Path.Combine(Environment.SystemDirectory, "netsh.exe");
                 string o;
-                Exec(netsh, "interface ipv4 delete route 0.0.0.0/1 \"" + tunnel + "\" store=active", 4000, out o);
-                Exec(netsh, "interface ipv4 delete route 128.0.0.0/1 \"" + tunnel + "\" store=active", 4000, out o);
-                Exec(netsh, "interface ipv6 delete route ::/1 \"" + tunnel + "\" store=active", 4000, out o);
-                Exec(netsh, "interface ipv6 delete route 8000::/1 \"" + tunnel + "\" store=active", 4000, out o);
+                List<string[]> routes = TunnelRoutes(tunnel);
+                for (int i = 0; i < routes.Count; i++)
+                {
+                    string family = routes[i][0], prefix = routes[i][1];
+                    Exec(netsh, "interface " + family + " delete route " + prefix + " \"" + tunnel + "\" store=active", 4000, out o);
+                }
             }
             catch (Exception) { }
+        }
+
+        /// <summary>Маршруты по AllowedIPs конфига для Table = off: 0.0.0.0/0 и ::/0
+        /// раскладываются на две /1 (чтобы не спорить с default-маршрутом), остальные
+        /// CIDR идут как есть. Раньше всегда ставились 0/0-маршруты, и не-WARP
+        /// WireGuard-конфиг с узким AllowedIPs заворачивал в туннель весь трафик.</summary>
+        private static List<string[]> TunnelRoutes(string tunnel)
+        {
+            List<string[]> list = new List<string[]>();
+            string conf = "";
+            try
+            {
+                string p = Path.Combine(Store.TunnelsDir(), tunnel + ".conf");
+                if (File.Exists(p)) conf = File.ReadAllText(p);
+            }
+            catch (Exception) { }
+            bool any = false;
+            if (conf.Length > 0)
+            {
+                string[] lines = conf.Replace("\r", "").Split('\n');
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string t = lines[i].Trim();
+                    int eq = t.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (!string.Equals(t.Substring(0, eq).Trim(), "AllowedIPs", StringComparison.OrdinalIgnoreCase)) continue;
+                    string[] parts = t.Substring(eq + 1).Split(',');
+                    for (int j = 0; j < parts.Length; j++)
+                    {
+                        string cidr = parts[j].Trim();
+                        if (cidr.Length == 0) continue;
+                        if (cidr == "0.0.0.0/0")
+                        {
+                            list.Add(new string[] { "ipv4", "0.0.0.0/1", "0.0.0.0" });
+                            list.Add(new string[] { "ipv4", "128.0.0.0/1", "0.0.0.0" });
+                            any = true;
+                        }
+                        else if (cidr == "::/0")
+                        {
+                            list.Add(new string[] { "ipv6", "::/1", "" });
+                            list.Add(new string[] { "ipv6", "8000::/1", "" });
+                            any = true;
+                        }
+                        else if (IsSafeCidr(cidr))
+                        {
+                            bool v6 = cidr.IndexOf(':') >= 0;
+                            list.Add(new string[] { v6 ? "ipv6" : "ipv4", cidr, v6 ? "" : "0.0.0.0" });
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if (!any)
+            {
+                // конфига нет/AllowedIPs не распарсили — поведение по умолчанию (WARP 0/0)
+                list.Add(new string[] { "ipv4", "0.0.0.0/1", "0.0.0.0" });
+                list.Add(new string[] { "ipv4", "128.0.0.0/1", "0.0.0.0" });
+                list.Add(new string[] { "ipv6", "::/1", "" });
+                list.Add(new string[] { "ipv6", "8000::/1", "" });
+            }
+            return list;
+        }
+
+        private static bool IsSafeCidr(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length > 64 || s.IndexOf('/') <= 0) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                    || c == ':' || c == '.' || c == '/';
+                if (!ok) return false;
+            }
+            return true;
         }
 
         /// <summary>MTU из конфига (или дефолт WARP 1280).</summary>
